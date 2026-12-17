@@ -45,7 +45,7 @@ jobs:
           KV_REST_API_URL: http://localhost
           KV_REST_API_TOKEN: ci
           BOT_TOKEN: '0:ci'
-        run: python -c "import bot, web, vhelpers; assert bot.SERVERLESS; print('ok')"
+        run: python -c "import bot, web, vhelpers, texts; assert bot.SERVERLESS; print('ok')"
 
       # Сайты кинотеатров могут не отвечать зарубежным серверам GitHub,
       # поэтому живая проверка афиши не валит сборку.

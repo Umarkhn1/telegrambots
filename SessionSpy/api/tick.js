@@ -10,7 +10,15 @@ async function runWork() {
 }
 
 export const POST = queue.handleCallback(async () => {
-  if (!(await isCurrentDeployment())) return console.log('устаревший деплой, цепочка остановлена');
+  if (!(await isCurrentDeployment())) {
+    // Передаём цепочку новому деплою, чтобы не ждать сторожа
+    const r = await fetch(`https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}/api/kick`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${process.env.WORK_SECRET}` },
+      signal: AbortSignal.timeout(20_000),
+    }).catch((e) => ({ status: String(e) }));
+    return console.log('устаревший деплой, цепочка передана новому:', r.status);
+  }
   try {
     await runWork();
   } catch (e) {
