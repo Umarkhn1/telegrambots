@@ -4,3 +4,7 @@ state.json.tmp
 __pycache__/
 cloudflared.exe
 tunnel.log
+.vercel
+node_modules
+.env.local
+.env*

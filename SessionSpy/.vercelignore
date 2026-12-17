@@ -1,0 +1,11 @@
+.env
+.env.*
+state.json
+state.json.tmp
+tunnel.log
+cloudflared.exe
+instrukciya.html
+*.md
+cinema-bot.service
+report_seats.py
+__pycache__

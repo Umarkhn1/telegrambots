@@ -1,0 +1,446 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Тексты бота</title>
+<script src="https://telegram.org/js/telegram-web-app.js"></script>
+<style>
+  :root {
+    --bg: var(--tg-theme-secondary-bg-color, #f1f2f6);
+    --card: var(--tg-theme-section-bg-color, var(--tg-theme-bg-color, #fff));
+    --text: var(--tg-theme-text-color, #111);
+    --hint: var(--tg-theme-hint-color, #8a8f98);
+    --link: var(--tg-theme-link-color, #2a7bd4);
+    --accent: var(--tg-theme-button-color, #2a7bd4);
+    --accent-text: var(--tg-theme-button-text-color, #fff);
+    --danger: var(--tg-theme-destructive-text-color, #d33);
+    --chat: #c9d7c3;
+    --bubble: #fff;
+    --hl: #ff9f0a;
+    --r: 12px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root { --chat: #0e1621; --bubble: #182533; }
+  }
+  html.dark { --chat: #0e1621; --bubble: #182533; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.4 -apple-system, "Segoe UI", Roboto, sans-serif;
+         background: var(--bg); color: var(--text); -webkit-tap-highlight-color: transparent; }
+  button { font: inherit; color: inherit; }
+  .hidden { display: none !important; }
+
+  /* --- список блоков --- */
+  .search { position: sticky; top: 0; z-index: 2; padding: 10px 12px; background: var(--bg); }
+  .search input { width: 100%; border: 0; border-radius: 10px; padding: 9px 12px;
+                  background: var(--card); color: var(--text); font: inherit; outline: none; }
+  .group h2 { margin: 16px 16px 6px; font-size: 13px; font-weight: 500; text-transform: uppercase;
+              letter-spacing: .03em; color: var(--hint); }
+  .list { background: var(--card); border-radius: var(--r); margin: 0 12px; overflow: hidden; }
+  .row { display: flex; align-items: center; gap: 10px; width: 100%; padding: 11px 14px;
+         border: 0; background: none; text-align: left; cursor: pointer; }
+  .row + .row { border-top: .5px solid color-mix(in srgb, var(--hint) 30%, transparent); }
+  .row .ic { flex: none; width: 30px; height: 30px; border-radius: 8px; display: grid;
+             place-items: center; font-size: 15px; background: color-mix(in srgb, var(--accent) 14%, transparent); }
+  .row .t { flex: 1; min-width: 0; }
+  .row .t b { display: block; font-weight: 500; }
+  .row .t span { display: block; color: var(--hint); font-size: 13px; white-space: nowrap;
+                 overflow: hidden; text-overflow: ellipsis; }
+  .badge { flex: none; font-size: 11px; padding: 2px 7px; border-radius: 20px;
+           background: color-mix(in srgb, var(--hl) 22%, transparent); color: var(--hl); font-weight: 600; }
+  .empty { text-align: center; color: var(--hint); padding: 40px 20px; }
+
+  /* --- экран правки --- */
+  .head { padding: 14px 16px 4px; }
+  .head h1 { margin: 0; font-size: 19px; }
+  .head p { margin: 4px 0 0; color: var(--hint); font-size: 14px; }
+  .seg { display: flex; margin: 12px 12px 0; padding: 2px; border-radius: 9px;
+         background: color-mix(in srgb, var(--hint) 18%, transparent); }
+  .seg button { flex: 1; border: 0; background: none; padding: 6px; border-radius: 7px; cursor: pointer; font-size: 14px; }
+  .seg button.on { background: var(--card); box-shadow: 0 1px 3px rgba(0,0,0,.12); font-weight: 600; }
+
+  .chat { margin: 10px 12px 0; padding: 14px 10px 10px; border-radius: var(--r); background: var(--chat);
+          display: flex; flex-direction: column; gap: 8px; min-height: 120px; }
+  .msg { max-width: 92%; align-self: flex-start; }
+  .bubble { position: relative; background: var(--bubble); color: var(--text); border-radius: 14px 14px 14px 4px;
+            padding: 7px 10px 8px; white-space: pre-wrap; word-wrap: break-word; box-shadow: 0 1px 1px rgba(0,0,0,.12); }
+  .photo { height: 120px; margin: -7px -10px 8px; border-radius: 14px 14px 0 0;
+           background: linear-gradient(135deg, #39506b, #8a5a44); display: grid; place-items: center;
+           color: rgba(255,255,255,.7); font-size: 13px; }
+  .bubble blockquote { margin: 4px 0; padding: 2px 8px; border-left: 3px solid var(--link);
+                       background: color-mix(in srgb, var(--link) 10%, transparent); border-radius: 4px; }
+  .bubble code, .bubble pre { font-family: ui-monospace, Menlo, monospace; font-size: 13px;
+                              background: color-mix(in srgb, var(--hint) 18%, transparent); border-radius: 4px; padding: 0 3px; }
+  .bubble a { color: var(--link); }
+  .spoiler { background: color-mix(in srgb, var(--hint) 45%, transparent); color: transparent; border-radius: 3px; }
+  .var { border-bottom: 1.5px dashed var(--link); }
+  .msg.focus .bubble, mark.hl { outline: 2px solid var(--hl); outline-offset: 2px; }
+  mark.hl { background: color-mix(in srgb, var(--hl) 16%, transparent); color: inherit; border-radius: 3px; }
+  .tag { display: inline-block; margin-bottom: 4px; font-size: 11px; font-weight: 600; color: #fff;
+         background: var(--hl); border-radius: 6px; padding: 1px 6px; }
+  .kb { display: grid; gap: 3px; margin-top: 3px; }
+  .kb .r { display: flex; gap: 3px; }
+  .kb .b { flex: 1; text-align: center; padding: 8px 6px; border-radius: 8px; font-size: 14px; font-weight: 500;
+           color: #fff; background: rgba(40, 60, 50, .35); backdrop-filter: blur(4px); white-space: nowrap;
+           overflow: hidden; text-overflow: ellipsis; }
+  .kb .b.focus { outline: 2px solid var(--hl); outline-offset: 1px; background: color-mix(in srgb, var(--hl) 70%, #000); }
+  .reply { margin: 0 12px; padding: 6px; border-radius: 0 0 var(--r) var(--r); background: color-mix(in srgb, var(--chat) 80%, #888); }
+  .reply .b { background: var(--bubble); color: var(--text); }
+  .chat.with-reply { border-radius: var(--r) var(--r) 0 0; }
+  .note { margin: 8px 16px 0; font-size: 13px; color: var(--hint); }
+  .note i { font-style: normal; border-bottom: 1.5px dashed var(--link); }
+
+  .editor { margin: 14px 12px 0; background: var(--card); border-radius: var(--r); overflow: hidden; }
+  .tools { display: flex; gap: 2px; padding: 6px; overflow-x: auto; border-bottom: .5px solid color-mix(in srgb, var(--hint) 30%, transparent); }
+  .tools button { flex: none; border: 0; background: none; min-width: 34px; height: 32px; border-radius: 7px;
+                  cursor: pointer; font-size: 14px; }
+  .tools button:active { background: color-mix(in srgb, var(--hint) 20%, transparent); }
+  textarea { display: block; width: 100%; min-height: 150px; border: 0; padding: 12px 14px; resize: vertical;
+             background: none; color: var(--text); font: 14px/1.45 ui-monospace, Menlo, monospace; outline: none; }
+  .vars { display: flex; flex-wrap: wrap; gap: 6px; padding: 0 14px 12px; }
+  .vars button { border: 0; border-radius: 16px; padding: 4px 10px; font-size: 13px; cursor: pointer;
+                 background: color-mix(in srgb, var(--link) 14%, transparent); color: var(--link); }
+  .vars .lbl { width: 100%; font-size: 12px; color: var(--hint); }
+  .err { margin: 8px 16px 0; color: var(--danger); font-size: 14px; }
+  .actions { display: flex; gap: 8px; margin: 14px 12px 24px; flex-wrap: wrap; }
+  .actions button { flex: 1 1 140px; border: 0; border-radius: 10px; padding: 11px; cursor: pointer;
+                    background: var(--card); color: var(--link); font-weight: 500; }
+  .actions button.primary { background: var(--accent); color: var(--accent-text); }
+  .actions button:disabled { opacity: .45; cursor: default; }
+  .toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: rgba(0,0,0,.8);
+           color: #fff; padding: 9px 16px; border-radius: 20px; font-size: 14px; z-index: 9; }
+</style>
+</head>
+<body>
+<div id="listView">
+  <div class="search"><input id="q" type="search" placeholder="Поиск по блокам и текстам"></div>
+  <div id="groups"></div>
+</div>
+
+<div id="editView" class="hidden">
+  <div class="head"><h1 id="eTitle"></h1><p id="eWhere"></p></div>
+  <div class="seg" id="seg">
+    <button data-v="new" class="on">Станет</button>
+    <button data-v="now">Сейчас в боте</button>
+  </div>
+  <div class="chat" id="chat"></div>
+  <div class="reply hidden" id="reply"></div>
+  <p class="note" id="legend"></p>
+  <div class="editor">
+    <div class="tools" id="tools">
+      <button data-w="b" title="Жирный"><b>B</b></button>
+      <button data-w="i" title="Курсив"><i>I</i></button>
+      <button data-w="u" title="Подчёркнутый"><u>U</u></button>
+      <button data-w="s" title="Зачёркнутый"><s>S</s></button>
+      <button data-w="code" title="Моноширинный">&lt;/&gt;</button>
+      <button data-w="blockquote" title="Цитата">❝</button>
+      <button data-w="tg-spoiler" title="Спойлер">▒</button>
+      <button data-w="a" title="Ссылка">🔗</button>
+    </div>
+    <textarea id="draft" spellcheck="false"></textarea>
+    <div class="vars" id="vars"></div>
+  </div>
+  <p class="err hidden" id="err"></p>
+  <div class="actions">
+    <button id="saveBtn" class="primary">Сохранить</button>
+    <button id="sendBtn">Прислать пример в чат</button>
+    <button id="resetBtn">Вернуть исходный</button>
+  </div>
+</div>
+
+<script>
+const tg = window.Telegram && Telegram.WebApp;
+const S = { items: [], byKey: {}, key: null, view: 'new' };
+const $ = (id) => document.getElementById(id);
+const KIND_ICON = { msg: '💬', part: '🧩', button: '🔘', list: '🎲' };
+const KIND_WORD = { msg: 'сообщение', part: 'часть сообщения', button: 'кнопка', list: 'случайные фразы' };
+
+if (tg) {
+  tg.ready(); tg.expand();
+  if (tg.colorScheme === 'dark') document.documentElement.classList.add('dark');
+}
+
+function toast(text) {
+  const t = document.createElement('div');
+  t.className = 'toast'; t.textContent = text;
+  document.body.appendChild(t); setTimeout(() => t.remove(), 2200);
+}
+
+async function api(method, body) {
+  const r = await fetch('/api/editor', {
+    method, headers: { 'content-type': 'application/json', 'x-telegram-init-data': tg ? tg.initData : '' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const data = await r.json().catch(() => ({ error: 'Сервер не ответил' }));
+  if (!r.ok) throw new Error(data.error || 'Ошибка ' + r.status);
+  return data;
+}
+
+function setItems(items) {
+  S.items = items; S.byKey = Object.fromEntries(items.map((i) => [i.key, i]));
+}
+
+/* ---------- отрисовка разметки Telegram ---------- */
+const TAGS = { b: 'b', strong: 'b', i: 'i', em: 'i', u: 'u', ins: 'u', s: 's', strike: 's', del: 's',
+               code: 'code', pre: 'pre', a: 'a', blockquote: 'blockquote', 'tg-spoiler': 'span' };
+const esc = (s) => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+// Telegram-HTML → безопасный DOM. vars: {имя: пример-HTML}; slot — DOM-узел вместо {@}
+function renderTg(src, vars = {}, slot = null) {
+  const marked = src.replace(/\{(\w+|@)\}/g, (m, n) =>
+    n === '@' ? (slot ? '\u0001@\u0002' : m) : (n in vars ? '\u0001' + n + '\u0002' : m));
+  const doc = new DOMParser().parseFromString('<div>' + marked + '</div>', 'text/html');
+  const out = document.createDocumentFragment();
+  (function walk(from, to) {
+    for (const node of from.childNodes) {
+      if (node.nodeType === 3) {
+        const parts = node.nodeValue.split(/\u0001(\w+|@)\u0002/);
+        parts.forEach((p, idx) => {
+          if (idx % 2 === 0) { if (p) to.appendChild(document.createTextNode(p)); return; }
+          if (p === '@') { to.appendChild(slot); return; }
+          const span = document.createElement('span');
+          span.className = 'var'; span.title = '{' + p + '} — подставит бот';
+          span.appendChild(renderTg(vars[p]));
+          to.appendChild(span);
+        });
+      } else if (node.nodeType === 1) {
+        const name = node.tagName.toLowerCase();
+        const tag = TAGS[name];
+        if (!tag) { walk(node, to); continue; }
+        const el = document.createElement(tag);
+        if (name === 'tg-spoiler') el.className = 'spoiler';
+        if (tag === 'a') { const h = node.getAttribute('href') || ''; if (/^(https?:|tg:)/.test(h)) el.href = h; el.target = '_blank'; }
+        walk(node, el); to.appendChild(el);
+        // Telegram сам переносит строку после цитаты, браузер добавил бы лишнюю
+        if ((tag === 'blockquote' || tag === 'pre') && node.nextSibling && node.nextSibling.nodeType === 3)
+          node.nextSibling.nodeValue = node.nextSibling.nodeValue.replace(/^\n/, '');
+      }
+    }
+  })(doc.body.firstChild, out);
+  return out;
+}
+
+/* ---------- проверка (та же, что на сервере) ---------- */
+const ALLOWED = new Set(['b','strong','i','em','u','ins','s','strike','del','code','pre','a','blockquote','tg-spoiler']);
+function validate(item, text) {
+  if (!text.trim()) return 'Текст не может быть пустым';
+  const limit = item.kind === 'button' ? 64 : item.photo ? 1024 : 3500;
+  if (text.length > limit) return `Слишком длинно: ${text.length} символов, можно до ${limit}`;
+  if (item.kind === 'button') {
+    if (/[<>]/.test(text)) return 'В подписи кнопки разметка не работает';
+    if (text.includes('\n')) return 'Подпись кнопки — одна строка';
+  }
+  const unknown = [...new Set([...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]))].filter((v) => !(v in item.vars));
+  if (unknown.length) return 'Неизвестные переменные: ' + unknown.map((u) => `{${u}}`).join(', ');
+  const stack = [];
+  for (const [, close, tag] of text.matchAll(/<(\/?)([a-zA-Z-]+)[^>]*>/g)) {
+    const t = tag.toLowerCase();
+    if (!ALLOWED.has(t)) return `Telegram не понимает тег <${t}>`;
+    if (close) { if (stack.at(-1) !== t) return `Тег </${t}> закрыт не по порядку`; stack.pop(); }
+    else stack.push(t);
+  }
+  if (stack.length) return `Не закрыт тег <${stack.at(-1)}>`;
+  if (/[<>]/.test(text.replace(/<(\/?)([a-zA-Z-]+)[^>]*>/g, ''))) return 'Символы < и > пишите как &lt; и &gt;';
+  return null;
+}
+
+/* ---------- список ---------- */
+function preview(text) { return text.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim(); }
+
+function renderList() {
+  const q = $('q').value.trim().toLowerCase();
+  const box = $('groups'); box.innerHTML = '';
+  const groups = {};
+  for (const it of S.items) {
+    if (q && !(it.title + ' ' + it.value + ' ' + it.where).toLowerCase().includes(q)) continue;
+    (groups[it.group] ||= []).push(it);
+  }
+  if (!Object.keys(groups).length) { box.innerHTML = '<p class="empty">Ничего не нашлось</p>'; return; }
+  for (const [g, items] of Object.entries(groups)) {
+    const sec = document.createElement('div'); sec.className = 'group';
+    sec.innerHTML = `<h2>${esc(g)}</h2>`;
+    const list = document.createElement('div'); list.className = 'list';
+    for (const it of items) {
+      const b = document.createElement('button'); b.className = 'row';
+      b.innerHTML = `<span class="ic">${KIND_ICON[it.kind]}</span>
+        <span class="t"><b>${esc(it.title)}</b><span>${esc(preview(it.value))}</span></span>
+        ${it.changed ? '<span class="badge">изменён</span>' : ''}`;
+      b.onclick = () => openItem(it.key);
+      list.appendChild(b);
+    }
+    sec.appendChild(list); box.appendChild(sec);
+  }
+}
+
+/* ---------- предпросмотр ---------- */
+function keyboardEl(rows, focusKey, focusLabel, cls = '') {
+  const kb = document.createElement('div'); kb.className = 'kb ' + cls;
+  for (const row of rows) {
+    const r = document.createElement('div'); r.className = 'r';
+    for (const k of row) {
+      const b = document.createElement('div');
+      b.className = 'b' + (k === focusKey ? ' focus' : '');
+      b.textContent = k === focusKey ? focusLabel : (S.byKey[k] ? S.byKey[k].value : k);
+      r.appendChild(b);
+    }
+    kb.appendChild(r);
+  }
+  return kb;
+}
+
+function bubble(content, { photo = false, focus = false, label = '' } = {}) {
+  const msg = document.createElement('div'); msg.className = 'msg' + (focus ? ' focus' : '');
+  if (label) { const t = document.createElement('span'); t.className = 'tag'; t.textContent = label; msg.appendChild(t); }
+  const b = document.createElement('div'); b.className = 'bubble';
+  if (photo) { const ph = document.createElement('div'); ph.className = 'photo'; ph.textContent = 'постер фильма'; b.appendChild(ph); }
+  b.appendChild(content); msg.appendChild(b);
+  return msg;
+}
+
+function highlighted(text, vars) {
+  const m = document.createElement('mark'); m.className = 'hl';
+  m.appendChild(renderTg(text, vars)); return m;
+}
+
+function drawPreview() {
+  const it = S.byKey[S.key];
+  const text = S.view === 'now' ? it.value : $('draft').value;
+  const chat = $('chat'), reply = $('reply');
+  chat.innerHTML = ''; reply.innerHTML = '';
+  reply.classList.add('hidden'); chat.classList.remove('with-reply');
+  const showMenu = (rows, focusKey, label) => {
+    reply.appendChild(keyboardEl(rows, focusKey, label));
+    reply.classList.remove('hidden'); chat.classList.add('with-reply');
+  };
+
+  if (it.kind === 'button') {
+    const p = S.byKey[it.parent];
+    const body = p.frame ? renderTg(p.frame, {}, renderTg(p.value, p.vars)) : renderTg(p.value, p.vars);
+    const msg = bubble(body, { photo: p.photo });
+    if (p.menu) showMenu(p.menu, it.key, text);
+    else msg.appendChild(keyboardEl(p.kb && p.kb.flat().includes(it.key) ? p.kb : [...(p.kb || []), [it.key]], it.key, text));
+    chat.appendChild(msg);
+    $('legend').innerHTML = 'Оранжевым выделена кнопка, которую вы меняете.';
+  } else if (it.kind === 'list') {
+    const lines = text.split('\n').filter((l) => l.trim());
+    lines.forEach((line, i) => {
+      const content = it.frame ? renderTg(it.frame, it.vars, highlighted(line, it.vars)) : highlighted(line, it.vars);
+      chat.appendChild(bubble(content, { label: i === 0 ? `фраза ${i + 1} из ${lines.length}` : `фраза ${i + 1}` }));
+    });
+    $('legend').innerHTML = 'Каждая строка — отдельная фраза, бот каждый раз берёт случайную. Выделено то, что вы меняете.';
+  } else if (it.kind === 'part') {
+    chat.appendChild(bubble(renderTg(it.frame, {}, highlighted(text, it.vars)), { photo: it.photo }));
+    $('legend').innerHTML = 'Выделен блок, который вы меняете; остальное в сообщении собирается отдельно.';
+  } else {
+    const msg = bubble(renderTg(text, it.vars), { photo: it.photo, focus: true, label: 'этот блок' });
+    if (it.kb) msg.appendChild(keyboardEl(it.kb));
+    chat.appendChild(msg);
+    if (it.menu) showMenu(it.menu);
+    $('legend').innerHTML = 'Выделено сообщение, которое вы меняете.';
+  }
+  if (Object.keys(it.vars).length) $('legend').innerHTML += ' <i>Подчёркнутое</i> — пример: на этом месте бот подставит настоящие данные.';
+}
+
+/* ---------- экран правки ---------- */
+function openItem(key) {
+  S.key = key; S.view = 'new';
+  const it = S.byKey[key];
+  $('eTitle').textContent = it.title;
+  $('eWhere').textContent = `${KIND_WORD[it.kind]} · ${it.where}`;
+  $('draft').value = it.value;
+  $('tools').classList.toggle('hidden', it.kind === 'button');
+  const vars = $('vars'); vars.innerHTML = '';
+  const names = Object.keys(it.vars);
+  if (names.length) {
+    vars.innerHTML = '<span class="lbl">Вставить то, что подставляет бот:</span>';
+    for (const n of names) {
+      const b = document.createElement('button'); b.textContent = `{${n}}`;
+      b.title = 'Пример: ' + preview(it.vars[n]);
+      b.onclick = () => insert(`{${n}}`, '');
+      vars.appendChild(b);
+    }
+  }
+  $('listView').classList.add('hidden'); $('editView').classList.remove('hidden');
+  window.scrollTo(0, 0);
+  if (tg) { tg.BackButton.show(); }
+  refresh();
+}
+
+function closeItem() {
+  if (dirty() && !confirm('Изменения не сохранены. Выйти без сохранения?')) return;
+  S.key = null;
+  $('editView').classList.add('hidden'); $('listView').classList.remove('hidden');
+  if (tg) { tg.BackButton.hide(); tg.MainButton.hide(); }
+  renderList();
+}
+
+const dirty = () => S.key && $('draft').value !== S.byKey[S.key].value;
+
+function refresh() {
+  const it = S.byKey[S.key];
+  const err = validate(it, $('draft').value);
+  $('err').textContent = err || ''; $('err').classList.toggle('hidden', !err);
+  $('seg').classList.toggle('hidden', !dirty());
+  if (!dirty()) S.view = 'new';
+  for (const b of $('seg').children) b.classList.toggle('on', b.dataset.v === S.view);
+  $('saveBtn').disabled = !dirty() || !!err;
+  $('sendBtn').disabled = !!err;
+  $('resetBtn').disabled = !it.changed && $('draft').value === it.default;
+  if (tg) {
+    if (dirty() && !err) { tg.MainButton.setText('Сохранить'); tg.MainButton.show(); }
+    else tg.MainButton.hide();
+  }
+  drawPreview();
+}
+
+function insert(before, after) {
+  const ta = $('draft');
+  const { selectionStart: a, selectionEnd: b, value } = ta;
+  ta.value = value.slice(0, a) + before + value.slice(a, b) + after + value.slice(b);
+  ta.focus(); ta.selectionStart = a + before.length; ta.selectionEnd = b + before.length;
+  refresh();
+}
+
+async function save() {
+  const it = S.byKey[S.key];
+  try {
+    if (tg) tg.MainButton.showProgress();
+    setItems((await api('POST', { key: it.key, action: 'save', text: $('draft').value })).items);
+    toast('Сохранено — бот уже пишет по-новому');
+    if (tg) tg.HapticFeedback.notificationOccurred('success');
+  } catch (e) { toast(e.message); }
+  finally { if (tg) tg.MainButton.hideProgress(); refresh(); }
+}
+
+$('draft').addEventListener('input', refresh);
+$('q').addEventListener('input', renderList);
+$('seg').addEventListener('click', (e) => { if (e.target.dataset.v) { S.view = e.target.dataset.v; refresh(); } });
+$('tools').addEventListener('click', (e) => {
+  const w = e.target.closest('button') && e.target.closest('button').dataset.w;
+  if (!w) return;
+  if (w === 'a') { const url = prompt('Адрес ссылки', 'https://'); if (url) insert(`<a href="${url.replace(/"/g, '&quot;')}">`, '</a>'); return; }
+  insert(`<${w}>`, `</${w}>`);
+});
+$('saveBtn').onclick = save;
+$('sendBtn').onclick = async () => {
+  try { await api('POST', { key: S.key, action: 'send', text: $('draft').value }); toast('Пример отправлен вам в чат'); }
+  catch (e) { toast(e.message); }
+};
+$('resetBtn').onclick = async () => {
+  const it = S.byKey[S.key];
+  if (!confirm('Вернуть исходный текст этого блока?')) return;
+  try {
+    setItems((await api('POST', { key: it.key, action: 'reset' })).items);
+    $('draft').value = S.byKey[it.key].value; toast('Исходный текст возвращён');
+  } catch (e) { toast(e.message); }
+  refresh();
+};
+if (tg) { tg.MainButton.onClick(save); tg.BackButton.onClick(closeItem); }
+
+(async () => {
+  try { setItems((await api('GET')).items); renderList(); }
+  catch (e) { $('groups').innerHTML = `<p class="empty">${esc(e.message)}</p>`; }
+})();
+</script>
+</body>
+</html>

@@ -24,6 +24,8 @@ from datetime import datetime, timedelta
 import requests
 
 import catalog as cat
+import texts
+from texts import T
 import cinematica as cm
 import gtickets as gt
 import web
@@ -74,6 +76,22 @@ if not os.path.isdir(STATE_DIR):
 STATE_PATH = os.path.join(STATE_DIR, "state.json")
 MEDIA = os.path.join(HERE, "media")
 
+# На Vercel процесс не живёт постоянно: память бота лежит в Upstash Redis,
+# а каждый вызов функции берёт замок, читает состояние и пишет его обратно.
+KV_URL = (os.environ.get("KV_REST_API_URL")
+          or os.environ.get("UPSTASH_REDIS_REST_URL") or "").strip().rstrip("/")
+KV_TOKEN = (os.environ.get("KV_REST_API_TOKEN")
+            or os.environ.get("UPSTASH_REDIS_REST_TOKEN") or "").strip()
+SERVERLESS = bool(KV_URL and KV_TOKEN)
+KV_STATE = "sessionspy:state"
+KV_LOCK = "sessionspy:lock"
+KV_TEXTS = "sessionspy:texts"
+TEXTS_PATH = os.path.join(STATE_DIR, "texts.json")
+LOCK_MS = 150000          # дольше самого долгого вызова функции
+# Бронь продлевается заранее: на Vercel проверка идёт раз в минуту, а не раз
+# в 20 секунд, и с запасом в 15 секунд бронь успевала бы протухнуть.
+HOLD_RENEW_SECONDS = int(os.environ.get("HOLD_RENEW_SECONDS", "15"))
+
 API = "https://api.telegram.org/bot%s/" % TOKEN
 
 WEEKDAYS = ["понедельник", "вторник", "среда", "четверг", "пятница",
@@ -100,12 +118,6 @@ def _movie_videos():
 
 MOVIE_VIDEOS = _movie_videos()
 
-VIDEO_CAPTION = (
-    "<b>Почему именно IMAX</b>\n\n"
-    "<blockquote>Фильм снимали под IMAX: на обычном экране кадр обрезан "
-    "сверху и снизу, на IMAX он раскрывается целиком — видно заметно "
-    "больше картинки. Разницу видно на видео.</blockquote>"
-)
 
 
 def _seat_anchors():
@@ -144,21 +156,7 @@ def anchor_for(hall_name, src="cm"):
     return None, None
 
 
-INVITE = [
-    "Друзья, сеансы уже открыты — забронируйте, пожалуйста, места, пока есть выбор.",
-    "Коллеги, места в продаже. Успейте забронировать, хорошие ряды разбирают быстро.",
-    "Ребята, билеты доступны — займите места заранее, пожалуйста.",
-    "Появились сеансы. Пожалуйста, определитесь со временем и бронируйте.",
-    "Билеты открыты. Кто идёт — бронируйте, будем рады всех видеть.",
-    "Прошу внимания: сеансы в продаже. Забронируйте места, пожалуйста.",
-]
 
-REMIND = [
-    "Небольшое напоминание: места ещё можно занять.",
-    "Напоминаю про сеансы — свободные места пока есть.",
-    "Тихо напоминаю: бронь всё ещё открыта.",
-    "Ещё раз напомню про билеты, чтобы не забылось.",
-]
 
 
 if sys.stdout is None or sys.stderr is None:
@@ -182,7 +180,37 @@ POOL = ThreadPoolExecutor(max_workers=6)
 SEATS_POOL = ThreadPoolExecutor(max_workers=10, thread_name_prefix="seats")
 
 
+_DIRTY = [False]
+
+
+class Busy(Exception):
+    """Замок состояния занят другим вызовом дольше, чем можно ждать."""
+
+
+def kv(*cmd):
+    r = requests.post(KV_URL, json=[str(c) for c in cmd],
+                      headers={"Authorization": "Bearer " + KV_TOKEN}, timeout=10)
+    out = r.json()
+    if "error" in out:
+        raise RuntimeError("redis %s: %s" % (cmd[0], out["error"]))
+    return out.get("result")
+
+
 def load_state():
+    if SERVERLESS:
+        raw, custom = kv("MGET", KV_STATE, KV_TEXTS)
+        texts.set_overrides(json.loads(custom) if custom else {})
+        # тёплый экземпляр функции помнит прошлый вызов — начинаем с чистого
+        STATE.clear()
+        STATE.update({"chats": {}, "subs": {}, "next_id": 1, "offset": 0, "videos": {}})
+        if raw:
+            STATE.update(json.loads(raw))
+        _DIRTY[0] = False
+        return
+    try:
+        texts.load_file(TEXTS_PATH)
+    except Exception as e:
+        log("не смог прочитать texts.json:", e)
     if os.path.exists(STATE_PATH):
         try:
             with open(STATE_PATH, "r", encoding="utf-8") as f:
@@ -191,12 +219,95 @@ def load_state():
             log("не смог прочитать state.json:", e)
 
 
+def load_texts():
+    """Только тексты — для бота на сервере, где состояние уже в памяти."""
+    if SERVERLESS:
+        custom = kv("GET", KV_TEXTS)
+        texts.set_overrides(json.loads(custom) if custom else {})
+    else:
+        texts.load_file(TEXTS_PATH)
+
+
+def save_texts():
+    body = texts.to_json()
+    if SERVERLESS:
+        kv("SET", KV_TEXTS, body)
+    else:
+        tmp = TEXTS_PATH + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(body)
+        os.replace(tmp, TEXTS_PATH)
+
+
 def save_state():
+    if SERVERLESS:
+        _DIRTY[0] = True          # запишется одним разом в конце вызова
+        return
     with _lock:
         tmp = STATE_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(STATE, f, ensure_ascii=False, indent=1)
         os.replace(tmp, STATE_PATH)
+
+
+def flush_state():
+    with _lock:
+        body = json.dumps(STATE, ensure_ascii=False)
+    kv("SET", KV_STATE, body)
+    _DIRTY[0] = False
+
+
+_UNLOCK = ("if redis.call('get', KEYS[1]) == ARGV[1] then "
+           "return redis.call('del', KEYS[1]) else return 0 end")
+
+
+class locked_state(object):
+    """Вызов функции целиком под замком: прочитать → поработать → записать.
+
+    Иначе webhook и ежеминутная проверка затирали бы изменения друг друга."""
+
+    def __init__(self, wait):
+        self.wait = wait
+        self.token = None
+
+    def __enter__(self):
+        token = "%x" % random.getrandbits(64)
+        deadline = time.time() + self.wait
+        while kv("SET", KV_LOCK, token, "NX", "PX", LOCK_MS) != "OK":
+            if time.time() >= deadline:
+                raise Busy()
+            time.sleep(0.4)
+        self.token = token
+        try:
+            load_state()
+            cm_login()
+        except Exception:
+            self._unlock()
+            raise
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            if _DIRTY[0]:
+                flush_state()
+        finally:
+            self._unlock()
+        return False
+
+    def _unlock(self):
+        try:
+            kv("EVAL", _UNLOCK, 1, KV_LOCK, self.token)
+        except Exception as e:
+            log("не снял замок (сам истечёт):", e)
+
+
+def bg(fn, *args):
+    """Долгая работа: на сервере — в пуле, на Vercel — прямо в этом вызове,
+    потому что после ответа функция замирает и пул бы не доработал."""
+    if SERVERLESS:
+        fn(*args)
+    else:
+        POOL.submit(fn, *args)
 
 
 # ------------------------------------------------------------------ telegram
@@ -668,18 +779,12 @@ def busy(chat_id, message_id, is_photo, text):
 
 
 def kb_categories():
-    return [[{"text": "🎬 Сегодня в кино", "callback_data": "cat|t"}],
-            [{"text": "🗓 Скоро в кино", "callback_data": "cat|s"}]]
+    return [[{"text": T("btn_today"), "callback_data": "cat|t"}],
+            [{"text": T("btn_soon"), "callback_data": "cat|s"}]]
 
 
 def show_start(chat_id, message_id=None, is_photo=False, with_menu=False):
-    text = ("🎟 <b>Афиша и уведомления о сеансах</b>\n\n"
-            "<blockquote>Смотрю за CINEMATICA и кинотеатрами gtickets: "
-            "Riviera, Premier, Parus, Next, Magic, Compass, CinemaPlex, "
-            "Sergeli.\n\n"
-            "<b>Сегодня в кино</b> — что идёт прямо сейчас.\n"
-            "<b>Скоро в кино</b> — фильмы, у которых сеансов ещё нет."
-            "</blockquote>\n\nВыберите раздел:")
+    text = T("start")
     if message_id:
         render(chat_id, message_id, is_photo, text, kb_categories())
     else:
@@ -688,11 +793,8 @@ def show_start(chat_id, message_id=None, is_photo=False, with_menu=False):
 
 def show_hello(chat_id):
     """Приветствие вместе с меню — одним сообщением, без пояснений."""
-    tg("sendMessage", chat_id=chat_id, parse_mode="HTML", reply_markup=MENU,
-       text="🎟 <b>Афиша и напоминалки о сеансах</b>\n\n"
-            "<blockquote>CINEMATICA, Riviera, Premier, Parus, Next, Magic, "
-            "Compass, CinemaPlex, Sergeli.</blockquote>\n\n"
-            "Жмите <b>«🎬 Новая напоминалка»</b>.")
+    tg("sendMessage", chat_id=chat_id, parse_mode="HTML", reply_markup=menu_markup(),
+       text=T("hello"))
 
 
 def short(s, n=40):
@@ -705,7 +807,7 @@ def video_button(sub_or_movie):
     srcs = sub_or_movie.get("srcs") or sub_or_movie.get("src") or {}
     cm_id = srcs.get("cm") if isinstance(srcs, dict) else None
     if cm_id and int(cm_id) in MOVIE_VIDEOS:
-        return [{"text": "🎥 Почему IMAX", "callback_data": "vid|%s" % cm_id}]
+        return [{"text": T("btn_video"), "callback_data": "vid|%s" % cm_id}]
     return None
 
 
@@ -730,8 +832,7 @@ def show_movies(chat_id, message_id, is_photo, kind, page=0):
     lst = movies(kind)
     if not lst:
         render(chat_id, message_id, is_photo,
-             "В этом разделе сейчас пусто." if kind == "s"
-             else "Не удалось получить афишу, попробуйте ещё раз.",
+             T("movies_empty") if kind == "s" else T("movies_fail"),
              kb_categories())
         return
     pages = max(1, (len(lst) + MOVIES_PER_PAGE - 1) // MOVIES_PER_PAGE)
@@ -744,10 +845,10 @@ def show_movies(chat_id, message_id, is_photo, kind, page=0):
     nav = pager(page, pages, lambda p: SEP.join(["cat", kind, str(p)]))
     if nav:
         kb.append(nav)
-    kb.append([{"text": "‹ назад", "callback_data": "home"}])
-    head = "Сегодня в кино" if kind == "t" else "Скоро в кино"
+    kb.append([{"text": T("btn_back"), "callback_data": "home"}])
+    head = T("section_today") if kind == "t" else T("section_soon")
     render(chat_id, message_id, is_photo,
-         "<b>%s</b> · %d фильмов\n\nВыберите фильм:" % (head, len(lst)), kb)
+           T("movies", section=esc(head), count=len(lst)), kb)
 
 
 def movie_info(m, limit=1000):
@@ -784,18 +885,16 @@ def show_venues(chat_id, message_id, is_photo, kind, m, ss):
     if not vs:
         # расписание ещё не открыто — показываем все площадки города,
         # чтобы можно было ждать конкретный кинотеатр и бронировать в нём
-        kb = [[{"text": "🔔 Любой кинотеатр",
+        kb = [[{"text": T("btn_any_cinema"),
                 "callback_data": SEP.join(["n", kind, mid_hash(m["key"]),
                                            "any", "any", "all", "all", "0"])}]]
         for v in all_venues():
             kb.append([{"text": ("⭐ " if v["src"] == "cm" else "") + short(v["title"], 30),
                         "callback_data": SEP.join(["s", kind, mid_hash(m["key"]),
                                                    v["cinema_id"]])}])
-        kb.append([{"text": "‹ назад", "callback_data": "cat" + SEP + kind}])
+        kb.append([{"text": T("btn_back"), "callback_data": "cat" + SEP + kind}])
         render(chat_id, message_id, is_photo,
-               movie_info(m, 700) + "\n\n<blockquote>Расписание ещё не открыто. "
-               "Выберите кинотеатр — скажу, как только он поставит сеансы."
-               "</blockquote>", kb, m.get("poster"))
+               movie_info(m, 700) + "\n\n" + T("schedule_closed"), kb, m.get("poster"))
         return
     kb = []
     for v in vs:
@@ -807,9 +906,9 @@ def show_venues(chat_id, message_id, is_photo, kind, m, ss):
     vb = video_button(m)
     if vb:
         kb.append(vb)
-    kb.append([{"text": "‹ назад", "callback_data": "cat" + SEP + kind}])
+    kb.append([{"text": T("btn_back"), "callback_data": "cat" + SEP + kind}])
     render(chat_id, message_id, is_photo,
-           movie_info(m, 700) + "\n\nВыберите кинотеатр:", kb, m.get("poster"))
+           movie_info(m, 700) + "\n\n" + T("choose_cinema"), kb, m.get("poster"))
 
 
 def show_sessions(chat_id, message_id, is_photo, kind, m, ss, cinema_id,
@@ -821,18 +920,16 @@ def show_sessions(chat_id, message_id, is_photo, kind, m, ss, cinema_id,
     vb = video_button(m)
     if vb:
         kb.append(vb)
-    kb.append([{"text": "🔔 Уведомить о новых сеансах",
+    kb.append([{"text": T("btn_notify"),
                 "callback_data": SEP.join(["cfg", kind, h, cinema_id])}])
     if is_owner(user_id):
         # владельцу — та же настройка, но сразу видно, что там есть автобронь
-        kb.append([{"text": "🎟 Автобронь: дата → зал → время",
+        kb.append([{"text": T("btn_autobook"),
                     "callback_data": SEP.join(["cfg", kind, h, cinema_id])}])
-    kb.append([{"text": "‹ назад", "callback_data": SEP.join(["v", kind, h])}])
+    kb.append([{"text": T("btn_back"), "callback_data": SEP.join(["v", kind, h])}])
     if not mine:
         render(chat_id, message_id, is_photo,
-               "🎬 <b>%s</b>\n📍 %s\n\n<blockquote>Этот кинотеатр ещё не "
-               "поставил сеансы. Включите напоминалку — сообщу, как только "
-               "они появятся.</blockquote>" % (esc(m["title"]), esc(venue)), kb)
+               T("cinema_empty", title=esc(m["title"]), cinema=esc(venue)), kb)
         return
     render(chat_id, message_id, is_photo, card(m["title"], venue, mine), kb)
 
@@ -857,7 +954,7 @@ def show_dates(chat_id, message_id, is_photo, kind, m, ss, cinema_id, page=0,
     pages = max(1, (len(days) + DATES_PER_PAGE - 1) // DATES_PER_PAGE)
     page = max(0, min(page, pages - 1))
 
-    kb = [[{"text": "📣 Любые новые сеансы и изменения",
+    kb = [[{"text": T("btn_any_change"),
             "callback_data": base + SEP + "any"}]]
     row = []
     for iso in days[page * DATES_PER_PAGE:(page + 1) * DATES_PER_PAGE]:
@@ -870,15 +967,10 @@ def show_dates(chat_id, message_id, is_photo, kind, m, ss, cinema_id, page=0,
     nav = pager(page, pages, lambda p: SEP.join(["cfg", kind, h, cinema_id, str(p)]))
     if nav:
         kb.append(nav)
-    kb.append([{"text": "‹ назад", "callback_data": SEP.join(["s", kind, h, cinema_id])}])
+    kb.append([{"text": T("btn_back"), "callback_data": SEP.join(["s", kind, h, cinema_id])}])
     render(chat_id, message_id, is_photo,
-         "🔔 <b>%s</b>\n\n<blockquote><b>Любые новые сеансы и изменения</b> — "
-         "напишу про всё, что появится в этом кинотеатре: и новый день "
-         "в расписании, и новый сеанс на дне, который уже открыт.\n\n"
-         "<b>Конкретная дата</b> — только про неё. В списке дни, которых "
-         "в расписании ещё нет: то, что уже в продаже, вы видели "
-         "экраном раньше.</blockquote>\n\nЧего ждём?%s"
-         % (esc(m["title"]), book_hint(user_id, "конкретную дату")), kb)
+         T("dates", title=esc(m["title"]),
+           hint=book_hint(user_id, "конкретную дату")), kb)
 
 
 def halls_of(ss, cinema_id):
@@ -959,25 +1051,24 @@ def book_hint(user_id, need):
     """Владельцу подсказываем, чего не хватает для автоброни."""
     if not is_owner(user_id):
         return ""
-    return "\n\n🎟 Для автоброни выберите %s." % need
+    return T("book_hint", need=need)
 
 
 def show_halls(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date,
                user_id=None):
     h = mid_hash(m["key"])
     base = SEP.join(["h", kind, h, cinema_id, date])
-    kb = [[{"text": "Любой зал", "callback_data": base + SEP + "all"}]]
+    kb = [[{"text": T("btn_any_hall"), "callback_data": base + SEP + "all"}]]
     for hid, name in sorted(halls_for(ss, cinema_id).items(), key=lambda kv: kv[1]):
         kb.append([{"text": short(name, 30), "callback_data": base + SEP + hid}])
     vb = video_button(m)
     if vb:
         kb.append(vb)
-    kb.append([{"text": "‹ назад", "callback_data": SEP.join(["cfg", kind, h, cinema_id])}])
+    kb.append([{"text": T("btn_back"), "callback_data": SEP.join(["cfg", kind, h, cinema_id])}])
     render(chat_id, message_id, is_photo,
-         "🔔 <b>%s</b> · %s\n\n<blockquote>Залы взяты из тех сеансов, что "
-         "этот кинотеатр ставил раньше. Зал — по желанию.</blockquote>%s"
-         % (esc(m["title"]), esc("любая дата" if date == "any" else d_long(date)),
-            book_hint(user_id, "конкретный зал")), kb)
+         T("halls", title=esc(m["title"]),
+           date=esc("любая дата" if date == "any" else d_long(date)),
+           hint=book_hint(user_id, "конкретный зал")), kb)
 
 
 def show_times(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date,
@@ -999,20 +1090,15 @@ def show_times(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date,
             row = []
     if row:
         kb.append(row)
-    kb.append([{"text": "‹ назад",
+    kb.append([{"text": T("btn_back"),
                 "callback_data": SEP.join(["d", kind, h, cinema_id, date])}])
-    note = ("Расписание этого фильма ещё не открыто, поэтому точных сеансов "
-            "нет. Выберите желаемое время — когда сеансы появятся, возьму "
-            "ближайший к нему."
-            if guess else
-            "Время по желанию: не выберете — пришлю все сеансы этой даты.")
+    note = T("times_note_guess") if guess else T("times_note")
     render(chat_id, message_id, is_photo,
-         "🔔 <b>%s</b> · %s · %s\n\n<blockquote>%s</blockquote>%s"
-         % (esc(m["title"]),
-            esc("любая дата" if date == "any" else d_long(date)),
-            esc(halls_for(ss, cinema_id).get(hall, "любой зал")), note,
-            book_hint(user_id, "зал и дату — время можно любое")
-            if hall == "all" or date == "any" else ""), kb)
+           T("times", title=esc(m["title"]),
+             date=esc("любая дата" if date == "any" else d_long(date)),
+             hall=esc(halls_for(ss, cinema_id).get(hall, "любой зал")), note=note,
+             hint=book_hint(user_id, "зал и дату — время можно любое")
+             if hall == "all" or date == "any" else ""), kb)
 
 
 def show_seats(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date, hall, tm):
@@ -1021,7 +1107,7 @@ def show_seats(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date, hall
     kb = [[{"text": "%d" % n, "callback_data": base + SEP + str(n)} for n in (1, 2, 3)],
           [{"text": "%d" % n, "callback_data": base + SEP + str(n)} for n in (4, 5, 6)],
           [{"text": "Без автоброни", "callback_data": base + SEP + "0"}],
-          [{"text": "‹ назад",
+          [{"text": T("btn_back"),
             "callback_data": SEP.join(["h", kind, h, cinema_id, date, hall])}]]
     warn = ("" if BOOK_PHONE else
             "\n\n⚠️ Сейчас автобронь не заработает: в <code>.env</code> пустой "
@@ -1037,14 +1123,9 @@ def show_seats(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date, hall
         when = "любое время"
         rule = "Возьму первый сеанс этого дня в выбранном зале."
     render(chat_id, message_id, is_photo,
-         "🎟 <b>%s</b> · %s · %s · %s\n\n"
-         "<blockquote>%s Как только сеанс появится, бот займёт места "
-         "в середине зала и пришлёт ссылку на оплату. Ссылка живёт 10 минут — "
-         "если никто не оплатит, бот забронирует заново.</blockquote>\n"
-         "Сколько мест бронировать?%s"
-         % (esc(m["title"]),
-            esc(d_long(date)), esc(halls_for(ss, cinema_id).get(hall, "зал")),
-            esc(when), rule, warn), kb)
+           T("seats", title=esc(m["title"]), date=esc(d_long(date)),
+             hall=esc(halls_for(ss, cinema_id).get(hall, "зал")),
+             when=esc(when), rule=rule, warn=warn), kb)
 
 
 def finish(chat_id, message_id, is_photo, user_id, kind, m, ss, cinema_id,
@@ -1072,15 +1153,9 @@ def finish(chat_id, message_id, is_photo, user_id, kind, m, ss, cinema_id,
         sub["seen"] = [s["sid"] for s in matched]
     save_state()
 
-    text = ("✅ <b>Напоминалка включена</b>\n\n<blockquote>%s</blockquote>\n\n"
-            % esc(sub_title(sub)))
-    if not sub.get("date"):
-        text += ("Слежу за этим кинотеатром целиком: напишу и про новый день "
-                 "в расписании, и про новый сеанс на дне, который уже открыт.")
-    elif matched:
-        text += "Сеансы на эту дату уже есть — сообщу, если добавят ещё."
-    else:
-        text += "Сеансов на эту дату пока нет — сообщу, как только появятся."
+    status = (T("sub_on_any") if not sub.get("date") else
+              T("sub_on_has") if matched else T("sub_on_wait"))
+    text = T("sub_on", sub=esc(sub_title(sub)), status=status)
     if sub.get("seats"):
         text += ("\n\n🎟 Автобронь на %d %s: %s"
                  % (sub["seats"], _seats_word(sub["seats"]),
@@ -1092,14 +1167,14 @@ def finish(chat_id, message_id, is_photo, user_id, kind, m, ss, cinema_id,
     vb = video_button(sub)
     if vb:
         kb.append(vb)
-    kb.append([{"text": "Отключить", "callback_data": "off%s%s" % (SEP, sub["id"])}])
+    kb.append([{"text": T("btn_off"), "callback_data": "off%s%s" % (SEP, sub["id"])}])
     render(chat_id, message_id, is_photo, text, kb)
 
     if sub.get("seats") and not BOOK_PHONE:
         send(chat_id, "⚠️ Автобронь не включится: в <code>.env</code> пустой "
                       "<code>BOOK_PHONE</code>.")
     elif booking_ready(sub) and matched:
-        POOL.submit(do_booking, sub)
+        bg(do_booking, sub)
 
 
 def on_callback(cb):
@@ -1126,7 +1201,7 @@ def on_callback(cb):
             return
         if step == "cat":
             if not is_warm("movies:%s" % p[1], 300):
-                busy(chat_id, mid, is_photo, "🎬 Собираю афишу обоих сайтов…")
+                busy(chat_id, mid, is_photo, T("busy_movies"))
             show_movies(chat_id, mid, is_photo, p[1], int(p[2]) if len(p) > 2 else 0)
             return
         if step == "vid":
@@ -1138,7 +1213,7 @@ def on_callback(cb):
             save_state()
             if sub and sub.get("hold"):
                 release_hold(sub)
-            edit(chat_id, mid, "Подписка отключена." if sub else "Уже отключена.", [])
+            edit(chat_id, mid, T("sub_off") if sub else "Уже отключена.", [])
             return
         if step == "free":
             if not is_owner(uid):
@@ -1156,10 +1231,8 @@ def on_callback(cb):
             save_state()
             link = session_url(sub, s) if s else None
             send(chat_id,
-                 "🔓 Бронь снята — места <b>%s</b> снова свободны.\n\n"
-                 "<blockquote>Успейте занять их на сайте: выберите те же "
-                 "места и оплатите как обычно.</blockquote>" % esc(seats),
-                 [[{"text": "🎬 Открыть сеанс", "url": link}]] if link else None)
+                 T("released", seats=esc(seats)),
+                 [[{"text": T("btn_open_session"), "url": link}]] if link else None)
             return
         if step in ("paid", "again"):
             if not is_owner(uid):
@@ -1174,10 +1247,9 @@ def on_callback(cb):
                     sub["hold"] = None
                     sub["seats"] = None
                 save_state()
-                send(chat_id, "👍 Принято, оплата подтверждена — автобронь "
-                              "выключена. Приятного просмотра!")
+                send(chat_id, T("paid_manual"))
             else:
-                POOL.submit(do_booking, sub, True)
+                bg(do_booking, sub, True)
             return
 
         kind = p[1]
@@ -1187,8 +1259,7 @@ def on_callback(cb):
             return
         if not is_warm("ss:%s:all" % m["key"], 60):
             busy(chat_id, mid, is_photo,
-                 "🎬 <b>%s</b>\n\nСобираю сеансы по кинотеатрам…"
-                 % html.escape(m["title"]))
+                 T("busy_sessions", title=esc(m["title"])))
         ss = sessions(m)
 
         if step == "v":
@@ -1229,33 +1300,21 @@ def on_callback(cb):
 
 # ------------------------------------------------------------------ команды
 
-HELP = (
-    "<b>Как это работает</b>\n\n"
-    "Жмите <b>«🎬 Новая напоминалка»</b> и дальше только кнопки:\n"
-    "<blockquote>раздел → фильм → кинотеатр → сеансы → «Уведомить»</blockquote>\n"
-    "<b>Два способа ждать</b>\n"
-    "<blockquote><b>Любые новые сеансы и изменения</b> — сообщу про всё новое "
-    "в этом кинотеатре: и про новый день, и про сеанс, добавленный на день, "
-    "который уже открыт.\n\n"
-    "<b>Конкретная дата</b> — только про неё. В списке те дни, которых "
-    "в расписании ещё нет: остальное уже в продаже, там ждать нечего."
-    "</blockquote>\n"
-    "Зал и время можно не выбирать — тогда придут все сеансы дня.\n\n"
-    "Автобронь (только у владельца) работает в обеих сетях: выберите день, "
-    "зал, время и количество мест — бот займёт середину зала и пришлёт "
-    "ссылку на оплату.\n\n"
-    "<b>«🧪 Проверить»</b> покажет, как выглядит уведомление.\n"
-    "<b>«🔔 Мои напоминалки»</b> — список, там же кнопка «Отключить»."
-)
+def menu_markup():
+    return {
+        "keyboard": [[{"text": T("btn_new")}],
+                     [{"text": T("btn_list")}, {"text": T("btn_help")}],
+                     [{"text": T("btn_test")}]],
+        "resize_keyboard": True,
+        "is_persistent": True,
+    }
 
 
-MENU = {
-    "keyboard": [[{"text": "🎬 Новая напоминалка"}],
-                 [{"text": "🔔 Мои напоминалки"}, {"text": "❓ Как это работает"}],
-                 [{"text": "🧪 Проверить"}]],
-    "resize_keyboard": True,
-    "is_persistent": True,
-}
+def menu_pressed(text, key, legacy):
+    """Кнопка нижнего меню: текущая подпись или старый значок —
+    у пользователей может висеть меню со старыми подписями."""
+    return text in (T(key), texts.DEFAULTS[key]) or text.startswith(legacy)
+
 
 
 def send_menu(chat_id):
@@ -1331,11 +1390,11 @@ def cmd_test(chat_id):
 def cmd_list(chat_id):
     subs = [s for s in STATE["subs"].values() if s["chat_id"] == chat_id]
     if not subs:
-        send(chat_id, "Напоминалок пока нет. Нажмите «🎬 Новая напоминалка».")
+        send(chat_id, T("list_empty"))
         return
     for s in subs:
-        send(chat_id, "<blockquote>%s</blockquote>" % esc(sub_title(s)),
-             [[{"text": "Отключить", "callback_data": "off%s%s" % (SEP, s["id"])}]])
+        send(chat_id, T("list_item", sub=esc(sub_title(s))),
+             [[{"text": T("btn_off"), "callback_data": "off%s%s" % (SEP, s["id"])}]])
 
 
 def on_message(m):
@@ -1347,8 +1406,7 @@ def on_message(m):
         remember_user(chat_id, u)
     if m.get("new_chat_members") and chat.get("type") != "private":
         pull_admins(chat_id)
-        send(chat_id, "Здравствуйте! Слежу за сеансами CINEMATICA и "
-                      "кинотеатров gtickets.\n/new — подписаться, /help — подробности.")
+        send(chat_id, T("group_hello"))
         save_state()
         return
 
@@ -1360,22 +1418,30 @@ def on_message(m):
         if chat.get("type") != "private":
             pull_admins(chat_id)
         show_hello(chat_id)
-    elif cmd == "/new" or text.startswith("🎬"):
+    elif cmd == "/new" or menu_pressed(text, "btn_new", "🎬"):
         if chat.get("type") != "private":
             pull_admins(chat_id)
         show_start(chat_id)
-    elif cmd == "/list" or text.startswith("🔔"):
+    elif cmd == "/list" or menu_pressed(text, "btn_list", "🔔"):
         cmd_list(chat_id)
-    elif cmd == "/help" or text.startswith("❓"):
-        send(chat_id, HELP)
-    elif cmd == "/test" or text.startswith("🧪"):
+    elif cmd == "/help" or menu_pressed(text, "btn_help", "❓"):
+        send(chat_id, T("help"))
+    elif cmd == "/test" or menu_pressed(text, "btn_test", "🧪"):
         # владельцу — живая проверка автоброни, остальным пример уведомления
         if is_owner(uid):
-            POOL.submit(cmd_book_test, chat_id, uid)
+            bg(cmd_book_test, chat_id, uid)
         else:
-            POOL.submit(cmd_test, chat_id)
+            bg(cmd_test, chat_id)
     elif cmd == "/menu":
         send_menu(chat_id)
+    elif cmd in ("/texts", "/edit") and is_owner(uid) and chat.get("type") == "private":
+        if PUBLIC_URL:
+            send(chat_id, "✏️ <b>Тексты бота</b>\n\nОткройте редактор: в нём видно, "
+                          "какой блок вы меняете и как он будет выглядеть.",
+                 [[{"text": "✏️ Открыть редактор",
+                    "web_app": {"url": PUBLIC_URL + "/editor/"}}]])
+        else:
+            send(chat_id, "Редактор работает только на сервере с PUBLIC_URL.")
     save_state()
 
 
@@ -1416,17 +1482,17 @@ def poll_telegram():
 def send_movie_video(chat_id, cm_movie_id):
     fn = MOVIE_VIDEOS.get(int(cm_movie_id))
     if fn:
-        send_video(chat_id, fn, VIDEO_CAPTION)
+        send_video(chat_id, fn, T("video_caption"))
 
 
 def notify(sub, fresh, first=False):
     chat_id = sub["chat_id"]
-    text = "🔔 <b>Появились сеансы!</b>\n\n" + card(sub["title"], sub["cinema"], fresh)
+    text = T("notify", card=card(sub["title"], sub["cinema"], fresh))
     kb = []
     vb = video_button(sub)
     if vb:
         kb.append(vb)
-    kb.append([{"text": "Отключить уведомления",
+    kb.append([{"text": T("btn_off_notify"),
                 "callback_data": "off%s%s" % (SEP, sub["id"])}])
     if sub.get("poster") and first:
         send_photo(chat_id, sub["poster"], text, kb)
@@ -1434,52 +1500,59 @@ def notify(sub, fresh, first=False):
         send(chat_id, text, kb)
 
     who = mentions(chat_id)
-    send(chat_id, random.choice(INVITE) + ("\n\n" + who if who else ""))
+    send(chat_id, random.choice(texts.phrases("invites")) + ("\n\n" + who if who else ""))
 
 
 def remind(sub, ss):
     chat_id = sub["chat_id"]
-    send(chat_id, random.choice(REMIND) + "\n\n"
+    send(chat_id, random.choice(texts.phrases("reminds")) + "\n\n"
          + card(sub["title"], sub["cinema"], ss, with_free=False))
     who = mentions(chat_id)
     if who:
         send(chat_id, who)
 
 
+def watch_once(fresh_fetch=True):
+    """Один проход по подпискам. fresh_fetch=False — сеансы уже скачаны
+    заранее (на Vercel это делается до замка, чтобы не держать его зря)."""
+    for sub in list(STATE["subs"].values()):
+        m = sub_movie(sub)
+        if fresh_fetch:
+            drop_sessions(m, sub["src"])
+        try:
+            ss = sessions(m, sub["src"])
+        except Exception as e:
+            log("сеансы %s: %s" % (sub["title"], e))
+            continue
+        matched = [s for s in ss if sub_matches(sub, s)]
+        if not matched:
+            continue
+        seen = set(sub.get("seen") or [])
+        fresh = [s for s in matched if s["sid"] not in seen]
+        if fresh:
+            log("новые сеансы %s: %d" % (sub["title"], len(fresh)))
+            with _lock:
+                sub["seen"] = [s["sid"] for s in matched]
+                sub["reminders"] = 0
+                sub["last_remind"] = time.time()
+            save_state()
+            notify(sub, fresh, first=not seen)
+            if booking_ready(sub):
+                do_booking(sub)
+        elif (sub.get("last_remind") and not sub.get("hold")
+              and sub.get("reminders", 0) < MAX_REMINDERS
+              and time.time() - sub["last_remind"] >= REMIND_SECONDS):
+            with _lock:
+                sub["reminders"] = sub.get("reminders", 0) + 1
+                sub["last_remind"] = time.time()
+            save_state()
+            remind(sub, matched)
+
+
 def watch_loop():
     while True:
         try:
-            for sub in list(STATE["subs"].values()):
-                m = sub_movie(sub)
-                drop_sessions(m, sub["src"])
-                try:
-                    ss = sessions(m, sub["src"])
-                except Exception as e:
-                    log("сеансы %s: %s" % (sub["title"], e))
-                    continue
-                matched = [s for s in ss if sub_matches(sub, s)]
-                if not matched:
-                    continue
-                seen = set(sub.get("seen") or [])
-                fresh = [s for s in matched if s["sid"] not in seen]
-                if fresh:
-                    log("новые сеансы %s: %d" % (sub["title"], len(fresh)))
-                    with _lock:
-                        sub["seen"] = [s["sid"] for s in matched]
-                        sub["reminders"] = 0
-                        sub["last_remind"] = time.time()
-                    save_state()
-                    notify(sub, fresh, first=not seen)
-                    if booking_ready(sub):
-                        do_booking(sub)
-                elif (sub.get("last_remind") and not sub.get("hold")
-                      and sub.get("reminders", 0) < MAX_REMINDERS
-                      and time.time() - sub["last_remind"] >= REMIND_SECONDS):
-                    with _lock:
-                        sub["reminders"] = sub.get("reminders", 0) + 1
-                        sub["last_remind"] = time.time()
-                    save_state()
-                    remind(sub, matched)
+            watch_once()
         except Exception as e:
             log("watch error:", e)
             traceback.print_exc()
@@ -1563,13 +1636,13 @@ def release_hold(sub):
 def pay_keyboard(sub, s, link):
     """Кнопки под бронью. У CINEMATICA оплата пока капризная, поэтому рядом
     лежит запасной ход: снять бронь и купить те же места руками на сайте."""
-    kb = [[{"text": "💳 Оплатить", "url": link}]]
+    kb = [[{"text": T("btn_pay"), "url": link}]]
     site = session_url(sub, s)
     if site:
-        kb.append([{"text": "🔓 Снять бронь и купить на сайте",
+        kb.append([{"text": T("btn_release"),
                     "callback_data": "free%s%s" % (SEP, sub["id"])}])
-    kb.append([{"text": "✅ Я оплатил", "callback_data": "paid%s%s" % (SEP, sub["id"])},
-               {"text": "🔁 Заново", "callback_data": "again%s%s" % (SEP, sub["id"])}])
+    kb.append([{"text": T("btn_paid"), "callback_data": "paid%s%s" % (SEP, sub["id"])},
+               {"text": T("btn_again"), "callback_data": "again%s%s" % (SEP, sub["id"])}])
     return kb
 
 
@@ -1583,7 +1656,7 @@ def do_booking(sub, force=False):
             return
         raw = s["raw"]
         if s["src"] == "cm" and raw.get("disable_sales"):
-            send(chat_id, "Продажа на этот сеанс закрыта, забронировать не получится.")
+            send(chat_id, T("sales_closed"))
             return
         if sub.get("hold") and force:
             release_hold(sub)
@@ -1592,8 +1665,7 @@ def do_booking(sub, force=False):
         rows_pref, center = anchor_for(s.get("hall"), s["src"])
         picked = cm.pick_seats(data, sub["seats"], rows_pref, center)
         if not picked:
-            send(chat_id, "Не нашёл %d мест рядом на этом сеансе — придётся "
-                          "выбирать вручную." % sub["seats"])
+            send(chat_id, T("no_seats", count=sub["seats"]))
             return
 
         form = None
@@ -1616,21 +1688,17 @@ def do_booking(sub, force=False):
         save_state()
 
         total = sum(float(p.get("price") or 0) for p in picked)
-        edge = ("" if cm.is_central(data, picked) else
-                "\n\n⚠️ Середина зала на этот сеанс уже разобрана — это "
-                "лучшее, что осталось рядом.")
+        edge = "" if cm.is_central(data, picked) else T("booked_edge")
         send(chat_id,
-             "🎟 <b>Места забронированы</b>\n\n<blockquote>%s\n%s · %s\n%s · %s\n"
-             "%s\nк оплате: %s</blockquote>%s\n\nСсылка живёт 10 минут. Кто "
-             "оплатит — нажмите кнопку, иначе забронирую заново."
-             % (esc(sub["title"]), esc(s["cinema"]), esc(s["hall"]),
-                esc(d_long(s["date"])), s["time"], cm.seats_text(picked),
-                cat._money(total), edge),
+             T("booked", title=esc(sub["title"]), cinema=esc(s["cinema"]),
+               hall=esc(s["hall"]), date=esc(d_long(s["date"])), time=s["time"],
+               seats=esc(cm.seats_text(picked)), total=esc(cat._money(total)),
+               edge=edge),
              pay_keyboard(sub, s, link))
         log("бронь %s: %s" % (sub["title"], cm.seats_text(picked)))
     except Exception as e:
         log("booking error:", e)
-        send(chat_id, "Не получилось забронировать: %s" % esc(e))
+        send(chat_id, T("booking_failed", error=esc(e)))
 
 
 # Числовые коды статуса заказа gtickets в открытом виде не описаны.
@@ -1660,35 +1728,135 @@ def hold_ttl(hold):
     return HOLD_SECONDS - (time.time() - hold["ts"])
 
 
+def booking_once():
+    """Один проход по броням: оплачена — поздравить, остывает — перебронировать."""
+    for sub in list(STATE["subs"].values()):
+        hold = sub.get("hold")
+        if not hold or not booking_ready(sub):
+            continue
+        try:
+            if hold.get("src") == "gt":
+                st = gt.order_status(hold["payment_id"])
+                paid = isinstance(st, int) and st in PAID_ORDER_STATUS
+                if st is not None:
+                    log("статус заказа %s: %s" % (hold["payment_id"], st))
+            else:
+                paid = _looks_paid(cm.payment_status(hold["payment_id"],
+                                                     token=TOKEN_CM["v"]))
+        except Exception as e:
+            log("статус оплаты %s: %s" % (sub["title"], e))
+            paid = False
+        if paid:
+            with _lock:
+                sub["hold"] = None
+                sub["seats"] = None
+            save_state()
+            send(sub["chat_id"], T("paid_auto"))
+            continue
+        if hold_ttl(hold) <= HOLD_RENEW_SECONDS:
+            log("бронь остыла, повторяю:", sub["title"])
+            do_booking(sub, force=True)
+
+
 def booking_loop():
     while True:
         try:
-            for sub in list(STATE["subs"].values()):
-                hold = sub.get("hold")
-                if not hold or not booking_ready(sub):
-                    continue
-                if hold.get("src") == "gt":
-                    st = gt.order_status(hold["payment_id"])
-                    paid = isinstance(st, int) and st in PAID_ORDER_STATUS
-                    if st is not None:
-                        log("статус заказа %s: %s" % (hold["payment_id"], st))
-                else:
-                    paid = _looks_paid(cm.payment_status(hold["payment_id"],
-                                                         token=TOKEN_CM["v"]))
-                if paid:
-                    with _lock:
-                        sub["hold"] = None
-                        sub["seats"] = None
-                    save_state()
-                    send(sub["chat_id"], "🎉 Оплата прошла — места ваши. "
-                                         "Приятного просмотра!")
-                    continue
-                if hold_ttl(hold) <= 15:
-                    log("бронь остыла, повторяю:", sub["title"])
-                    do_booking(sub, force=True)
+            booking_once()
         except Exception as e:
             log("booking loop:", e)
         time.sleep(20)
+
+
+# --------------------------------------------------------- Vercel: точки входа
+
+def run_tick():
+    """Ежеминутная работа на Vercel: брони и новые сеансы.
+
+    Сайты кинотеатров опрашиваются до замка — это самая долгая часть,
+    и нажатия кнопок не должны её ждать."""
+    load_state()
+    subs = list(STATE["subs"].values())
+    if not subs:
+        return "подписок нет"
+
+    def fetch(sub):
+        m = sub_movie(sub)
+        drop_sessions(m, sub["src"])
+        try:
+            sessions(m, sub["src"])
+        except Exception as e:
+            log("сеансы %s: %s" % (sub["title"], e))
+
+    list(POOL.map(fetch, subs))
+    try:
+        with locked_state(wait=20):
+            try:
+                booking_once()
+            except Exception as e:
+                log("booking:", e)
+                traceback.print_exc()
+            try:
+                watch_once(fresh_fetch=False)
+            except Exception as e:
+                log("watch:", e)
+                traceback.print_exc()
+    except Busy:
+        return "замок занят, следующая проверка через минуту"
+    return "подписок: %d" % len(subs)
+
+
+def run_update(u):
+    """Апдейт из webhook Telegram. Busy — пусть Telegram пришлёт ещё раз."""
+    with locked_state(wait=45):
+        handle_update(u)
+
+
+def text_sample(key, value=None):
+    """Пример блока целиком — как его увидит пользователь (для «прислать мне»)."""
+    item = next(i for i in texts.catalog() if i["key"] == key)
+    val = item["value"] if value is None else value
+    fill = lambda t, vs: texts._VAR.sub(
+        lambda m: str(vs.get(m.group(1), m.group(0))), t)
+    if item["kind"] == "button":
+        parent = next(i for i in texts.catalog() if i["key"] == item["parent"])
+        body = fill(parent["value"], parent["vars"])
+        if parent["frame"]:
+            body = parent["frame"].replace("{@}", body)
+        return body, item["parent"], {key: val}
+    if item["kind"] == "list":
+        lines = [x for x in val.split("\n") if x.strip()]
+        body = "\n\n".join("• " + x for x in lines)
+        return item["frame"].replace("{@}", body) if item["frame"] else body, key, {}
+    body = fill(val, item["vars"])
+    if item["frame"]:
+        body = item["frame"].replace("{@}", body)
+    return body, key, {}
+
+
+def send_text_sample(chat_id, key, value=None):
+    body, holder, labels = text_sample(key, value)
+    item = next(i for i in texts.catalog() if i["key"] == holder)
+    label = lambda k: labels.get(k) or T(k)
+    note = "🧪 <i>Пример блока «%s»</i>\n\n" % esc(
+        next(i for i in texts.catalog() if i["key"] == key)["title"])
+    if item.get("menu"):
+        # нижнее меню показываем кнопками под сообщением: настоящее меню
+        # в чате не должно меняться, пока правка не сохранена
+        note += "<i>Кнопки ниже — так будет выглядеть нижнее меню.</i>\n\n"
+        rows = [list(r) for r in item["menu"]]
+    else:
+        rows = list(item.get("kb") or [])
+    extra = [k for k in labels if k not in sum(rows, [])]
+    if extra:
+        rows.append(extra)            # кнопка, которая видна не всегда (например, IMAX)
+    kb = [[{"text": label(k), "callback_data": "noop"} for k in row] for row in rows]
+    return bool(send(chat_id, note + body, kb or None))
+
+
+def pay_hold(order_id):
+    """Бронь для странички оплаты — только чтение, без замка."""
+    load_state()
+    return find_hold(order_id)
 
 
 # ---------------------------------------------------------------------- main

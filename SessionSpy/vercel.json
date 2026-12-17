@@ -1,0 +1,19 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "framework": null,
+  "regions": ["iad1"],
+  "ignoreCommand": "git diff --quiet HEAD^ HEAD -- .",
+  "rewrites": [{ "source": "/pay/:order", "destination": "/api/pay?order=:order" }],
+  "functions": {
+    "api/telegram.py": { "maxDuration": 120 },
+    "api/work.py": { "maxDuration": 140 },
+    "api/tick.js": {
+      "maxDuration": 200,
+      "experimentalTriggers": [{ "type": "queue/v2beta", "topic": "tick" }]
+    },
+    "api/watchdog.js": { "experimentalTriggers": [{ "type": "schedule/v1beta" }] }
+  },
+  "schedules": {
+    "watchdog": { "schedule": "*/15 * * * *", "function": "api/watchdog" }
+  }
+}

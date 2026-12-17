@@ -1,0 +1,54 @@
+name: SessionSpy check
+
+# Проверка перед деплоем. Сам деплой делает Vercel (Git-интеграция):
+# push в main с изменениями в SessionSpy/ уходит в прод, другие ветки — в preview.
+on:
+  push:
+    paths: ['SessionSpy/**', '.github/workflows/sessionspy.yml']
+  pull_request:
+    paths: ['SessionSpy/**', '.github/workflows/sessionspy.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: SessionSpy
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Зависимости
+        run: |
+          pip install -r requirements.txt
+          npm ci
+
+      - name: Синтаксис Python и JS
+        run: |
+          python -m py_compile *.py api/*.py
+          for f in api/*.js lib/*.js; do node --check "$f"; done
+
+      - name: Модули бота импортируются в режиме Vercel
+        env:
+          KV_REST_API_URL: http://localhost
+          KV_REST_API_TOKEN: ci
+          BOT_TOKEN: '0:ci'
+        run: python -c "import bot, web, vhelpers; assert bot.SERVERLESS; print('ok')"
+
+      # Сайты кинотеатров могут не отвечать зарубежным серверам GitHub,
+      # поэтому живая проверка афиши не валит сборку.
+      - name: Живая проверка афиши
+        continue-on-error: true
+        run: timeout 120 python bot.py --selftest
