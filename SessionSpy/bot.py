@@ -51,7 +51,8 @@ def load_env():
 load_env()
 
 TOKEN = os.environ.get("BOT_TOKEN", "").strip()
-OWNER_ID = int(os.environ.get("OWNER_ID", "0") or 0)
+# Владелец: только его команды бот выполняет, только ему доступна автобронь
+OWNER_ID = int(os.environ.get("OWNER_ID", "") or 743813399)
 POLL_SECONDS = int(os.environ.get("POLL_SECONDS", "90"))
 REMIND_SECONDS = int(os.environ.get("REMIND_SECONDS", "3600"))
 MAX_REMINDERS = int(os.environ.get("MAX_REMINDERS", "12"))
@@ -445,7 +446,7 @@ def esc(s):
 
 def register_commands():
     cmds = [
-        {"command": "start", "description": "показать меню"},
+        {"command": "start", "description": "начало"},
         {"command": "new", "description": "новая напоминалка"},
         {"command": "list", "description": "мои напоминалки"},
         {"command": "test", "description": "показать пример уведомления"},
@@ -793,9 +794,10 @@ def show_start(chat_id, message_id=None, is_photo=False, with_menu=False):
 
 
 def show_hello(chat_id):
-    """Приветствие вместе с меню — одним сообщением, без пояснений."""
-    tg("sendMessage", chat_id=chat_id, parse_mode="HTML", reply_markup=menu_markup(),
-       text=T("hello"))
+    """Приветствие. Бот работает только командами, поэтому заодно убирает
+    нижнее меню, которое могло остаться у пользователя от прежней версии."""
+    tg("sendMessage", chat_id=chat_id, parse_mode="HTML",
+       reply_markup={"remove_keyboard": True}, text=T("hello"))
 
 
 def short(s, n=40):
@@ -1363,27 +1365,6 @@ def on_callback(cb):
 
 # ------------------------------------------------------------------ команды
 
-def menu_markup():
-    return {
-        "keyboard": [[{"text": T("btn_new")}],
-                     [{"text": T("btn_list")}, {"text": T("btn_help")}],
-                     [{"text": T("btn_test")}]],
-        "resize_keyboard": True,
-        "is_persistent": True,
-    }
-
-
-def menu_pressed(text, key, legacy):
-    """Кнопка нижнего меню: текущая подпись или старый значок —
-    у пользователей может висеть меню со старыми подписями."""
-    return text in (T(key), texts.DEFAULTS[key]) or text.startswith(legacy)
-
-
-
-def send_menu(chat_id):
-    show_hello(chat_id)
-
-
 # Живая проверка автоброни: реальный сеанс, реальная бронь, реальная ссылка.
 TEST_BOOKING = {"movie": 956, "cinema": "cm", "time": "15:10", "seats": 6}
 
@@ -1427,29 +1408,6 @@ def cmd_book_test(chat_id, user_id):
             "callback_data": "off%s%s" % (SEP, sub["id"])}]])
 
 
-def cmd_test(chat_id):
-    """Показывает, как выглядит уведомление, на реальном ближайшем сеансе."""
-    send(chat_id, "🧪 Проверка. Дальше — то же самое, что придёт при новых сеансах.")
-    try:
-        for m in movies("t"):
-            ss = sessions(m)
-            if not ss:
-                continue
-            v = cat.venues(ss)[0]
-            mine = [s for s in ss if s["cinema_id"] == v["cinema_id"]][:4]
-            demo = {"id": "0", "chat_id": chat_id, "title": m["title"],
-                    "poster": m.get("poster"), "cinema": v["title"],
-                    "srcs": m["src"], "kind": "t"}
-            notify(demo, mine, first=True)
-            send(chat_id, "Так это и выглядит. Напоминалка включается кнопкой "
-                          "«🎬 Новая напоминалка».")
-            return
-        send(chat_id, "Сейчас нет ни одного сеанса для примера.")
-    except Exception as e:
-        log("test:", e)
-        send(chat_id, "Не получилось собрать пример: %s" % esc(e))
-
-
 def cmd_list(chat_id):
     subs = [s for s in STATE["subs"].values() if s["chat_id"] == chat_id]
     if not subs:
@@ -1476,28 +1434,27 @@ def on_message(m):
     text = (m.get("text") or "").strip()
     cmd = text.split()[0].split("@")[0].lower() if text else ""
     uid = (m.get("from") or {}).get("id")
+    # Команды слушаются только от владельца, остальных бот не замечает
+    if not cmd.startswith("/") or not is_owner(uid):
+        save_state()
+        return
 
-    if cmd == "/start":
+    if cmd in ("/start", "/menu"):
         if chat.get("type") != "private":
             pull_admins(chat_id)
         show_hello(chat_id)
-    elif cmd == "/new" or menu_pressed(text, "btn_new", "🎬"):
+    elif cmd == "/new":
         if chat.get("type") != "private":
             pull_admins(chat_id)
         show_start(chat_id)
-    elif cmd == "/list" or menu_pressed(text, "btn_list", "🔔"):
+    elif cmd == "/list":
         cmd_list(chat_id)
-    elif cmd == "/help" or menu_pressed(text, "btn_help", "❓"):
+    elif cmd == "/help":
         send(chat_id, T("help"))
-    elif cmd == "/test" or menu_pressed(text, "btn_test", "🧪"):
-        # владельцу — живая проверка автоброни, остальным пример уведомления
-        if is_owner(uid):
-            bg(cmd_book_test, chat_id, uid)
-        else:
-            bg(cmd_test, chat_id)
-    elif cmd == "/menu":
-        send_menu(chat_id)
-    elif cmd in ("/texts", "/edit") and is_owner(uid) and chat.get("type") == "private":
+    elif cmd == "/test":
+        # живая проверка автоброни
+        bg(cmd_book_test, chat_id, uid)
+    elif cmd in ("/texts", "/edit") and chat.get("type") == "private":
         if PUBLIC_URL:
             send(chat_id, "✏️ <b>Тексты бота</b>\n\nОткройте редактор: в нём видно, "
                           "какой блок вы меняете и как он будет выглядеть.",
