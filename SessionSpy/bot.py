@@ -2095,8 +2095,8 @@ def phone_pair(code, name):
 
 
 def phone_test(user):
-    phone_push(user, {"kind": "test", "sub": "", "title": "Проверка будильника",
-                      "cinema": "SessionSpy"})
+    phone_push(user, {"kind": "test", "sub": "", "title": "Так зазвонит, когда бот забронирует места",
+                      "cinema": ""})
 
 
 def _tg_upload(method, field, filename, blob, mime, fields):

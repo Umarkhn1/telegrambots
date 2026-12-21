@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Билет с колокольчиком: синий круг, белый звонок -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#3D7DFF" android:pathData="M54,4a50,50 0 1,0 0.01,0z" />
+    <path android:fillColor="#FFFFFF"
+        android:pathData="M54,26c-2.8,0 -5,2.2 -5,5v1.7c-8.6,2.2 -15,10 -15,19.3v13l-6,6v3h52v-3l-6,-6v-13c0,-9.3 -6.4,-17.1 -15,-19.3V31c0,-2.8 -2.2,-5 -5,-5zM46,77c0,4.4 3.6,8 8,8s8,-3.6 8,-8z" />
+</vector>

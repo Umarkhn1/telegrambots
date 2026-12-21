@@ -4,7 +4,7 @@
   "regions": [
     "iad1"
   ],
-  "ignoreCommand": "git diff --quiet HEAD^ HEAD -- .",
+  "ignoreCommand": "git diff --quiet HEAD^ HEAD -- . ':(exclude)android'",
   "rewrites": [
     {
       "source": "/pay/:order",

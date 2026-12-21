@@ -1,0 +1,49 @@
+plugins {
+    id "com.android.application"
+}
+
+// Подпись: ключ из переменных окружения (CI и локальная сборка выпуска).
+// Без них APK подписывается отладочным ключом — поставить можно, но
+// обновлять поверх версии с настоящим ключом не выйдет.
+def storeFileEnv = System.getenv("SIGN_STORE_FILE")
+
+android {
+    namespace "uz.sessionspy.alarm"
+    compileSdk 36
+
+    defaultConfig {
+        applicationId "uz.sessionspy.alarm"
+        minSdk 26
+        targetSdk 36
+        versionCode Integer.parseInt(System.getenv("APP_VERSION_CODE") ?: "1")
+        versionName System.getenv("APP_VERSION_NAME") ?: "1.0-dev"
+        buildConfigField "String", "SERVER", "\"${System.getenv("APP_SERVER") ?: "https://sessionspy.vercel.app"}\""
+    }
+
+    buildFeatures {
+        buildConfig true
+    }
+
+    signingConfigs {
+        if (storeFileEnv) {
+            release {
+                storeFile file(storeFileEnv)
+                storePassword System.getenv("SIGN_STORE_PASS")
+                keyAlias System.getenv("SIGN_KEY_ALIAS") ?: "sessionspy"
+                keyPassword System.getenv("SIGN_KEY_PASS") ?: System.getenv("SIGN_STORE_PASS")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+            signingConfig storeFileEnv ? signingConfigs.release : signingConfigs.debug
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+}

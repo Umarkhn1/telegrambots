@@ -1,0 +1,48 @@
+name: SessionSpy app
+
+# Собирает APK будильника и выкладывает выпуском sessionspy-app-<номер>.
+# Бот по команде /phone присылает APK из последнего такого выпуска.
+on:
+  push:
+    branches: [main]
+    paths: ["SessionSpy/android/**", ".github/workflows/sessionspy-app.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: SessionSpy/android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - uses: android-actions/setup-android@v3
+      - name: Ключ подписи
+        env:
+          SIGN_STORE_B64: ${{ secrets.SESSIONSPY_SIGN_STORE_B64 }}
+        run: |
+          test -n "$SIGN_STORE_B64" || { echo "Нет секрета SESSIONSPY_SIGN_STORE_B64"; exit 1; }
+          echo "$SIGN_STORE_B64" | base64 -d > "$RUNNER_TEMP/app.jks"
+      - name: Сборка
+        env:
+          SIGN_STORE_FILE: ${{ runner.temp }}/app.jks
+          SIGN_STORE_PASS: ${{ secrets.SESSIONSPY_SIGN_STORE_PASS }}
+          SIGN_KEY_ALIAS: sessionspy
+          APP_VERSION_CODE: ${{ github.run_number }}0
+          APP_VERSION_NAME: 1.${{ github.run_number }}
+        run: ./gradlew assembleRelease --console=plain
+      - name: Выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/release/app-release.apk SessionSpy.apk
+          gh release create "sessionspy-app-1.${{ github.run_number }}" SessionSpy.apk \
+            --title "SessionSpy будильник 1.${{ github.run_number }}" \
+            --notes "APK для Android. В боте: /phone." --target "${{ github.sha }}"
