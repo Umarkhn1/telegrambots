@@ -9,11 +9,13 @@
 """
 
 import hashlib
+import hmac
 import html
 import json
 import os
 import random
 import re
+import secrets
 import sys
 import threading
 import time
@@ -450,6 +452,8 @@ def register_commands():
         {"command": "new", "description": "новая напоминалка"},
         {"command": "list", "description": "мои напоминалки"},
         {"command": "test", "description": "показать пример уведомления"},
+        {"command": "phone", "description": "телефон-будильник"},
+        {"command": "alarm", "description": "проверить будильник на телефоне"},
         {"command": "help", "description": "как это работает"},
     ]
     for scope in ({"type": "default"}, {"type": "all_private_chats"},
@@ -1276,6 +1280,7 @@ def on_callback(cb):
             save_state()
             if sub and sub.get("hold"):
                 release_hold(sub)
+                phone_event(sub, "clear")
             edit(chat_id, mid, T("sub_off") if sub else "Уже отключена.", [])
             return
         if step == "free":
@@ -1286,19 +1291,7 @@ def on_callback(cb):
             if not sub or not sub.get("hold"):
                 answer(cb["id"], "Бронь уже снята")
                 return
-            seats = sub["hold"].get("seats") or ""
-            s = find_session(sub)
-            ok = release_hold(sub)
-            with _lock:
-                sub["hold"] = None
-            save_state()
-            if not ok:
-                send(chat_id, T("release_failed", seats=esc(seats)))
-                return
-            link = session_url(sub, s) if s else None
-            send(chat_id,
-                 T("released", seats=esc(seats)),
-                 [[{"text": T("btn_open_session"), "url": link}]] if link else None)
+            sub_release(sub)
             return
         if step in ("paid", "again"):
             if not is_owner(uid):
@@ -1309,11 +1302,7 @@ def on_callback(cb):
                 answer(cb["id"], "Подписка уже отключена")
                 return
             if step == "paid":
-                with _lock:
-                    sub["hold"] = None
-                    sub["seats"] = None
-                save_state()
-                send(chat_id, T("paid_manual"))
+                sub_paid(sub)
             else:
                 bg(do_booking, sub, True)
             return
@@ -1455,6 +1444,11 @@ def on_message(m):
     elif cmd == "/test":
         # живая проверка автоброни
         bg(cmd_book_test, chat_id, uid)
+    elif cmd == "/phone" and chat.get("type") == "private":
+        cmd_phone(chat_id, uid)
+    elif cmd == "/alarm" and chat.get("type") == "private":
+        phone_test(uid)
+        send(chat_id, T("alarm_sent"))
     elif cmd in ("/texts", "/edit") and chat.get("type") == "private":
         if PUBLIC_URL:
             send(chat_id, "✏️ <b>Тексты бота</b>\n\nОткройте редактор: в нём видно, "
@@ -1522,6 +1516,10 @@ def notify(sub, fresh, first=False):
 
     who = mentions(chat_id)
     send(chat_id, random.choice(texts.phrases("invites")) + ("\n\n" + who if who else ""))
+    lines = ["%s · %s · %s" % (d_short(s["date"]), s.get("hall") or "", s["time"])
+             for s in sorted(fresh, key=lambda s: (s["date"], s["time"]))[:6]]
+    phone_event(sub, "sessions", when="\n".join(lines), count=len(fresh),
+                url=session_url(sub, fresh[0]) or "")
 
 
 def remind(sub, ss):
@@ -1640,16 +1638,42 @@ def pay_url(form):
     return "%s/pay/%s" % (PUBLIC_URL, order)
 
 
+# CINEMATICA даёт не больше 6 мест в одном заказе — компанию больше
+# бот оформляет несколькими заказами на соседние места
+MAX_PER_ORDER = int(os.environ.get("MAX_PER_ORDER", "6"))
+
+
+def hold_parts(hold):
+    """Заказы брони. Старые брони без parts — один заказ."""
+    if not hold:
+        return []
+    return hold.get("parts") or [{"payment_id": hold["payment_id"], "url": hold.get("url"),
+                                  "form": hold.get("form"), "seats": hold.get("seats"),
+                                  "total": hold.get("total"), "count": None}]
+
+
+def split_seats(picked, limit=MAX_PER_ORDER):
+    """7 мест -> 4 + 3, 10 -> 5 + 5: поровну и по порядку, соседи вместе."""
+    n = len(picked)
+    k = max(1, -(-n // limit))
+    sizes = [n // k + (1 if i < n % k else 0) for i in range(k)]
+    out, i = [], 0
+    for size in sizes:
+        out.append(picked[i:i + size])
+        i += size
+    return out
+
+
 def find_hold(order_id):
     """Бронь по номеру заказа — этим ключом открывается страничка оплаты."""
     for sub in list(STATE["subs"].values()):
-        hold = sub.get("hold") or {}
-        form = hold.get("form") or {}
-        if (form.get("params") or {}).get("orderid") == order_id:
-            return {"url": form.get("url"), "params": form.get("params"),
-                    "title": sub.get("title") or "Оплата брони",
-                    "note": "%s · %s" % (hold.get("seats") or "",
-                                         sub.get("cinema") or "")}
+        for part in hold_parts(sub.get("hold")):
+            form = part.get("form") or {}
+            if (form.get("params") or {}).get("orderid") == order_id:
+                return {"url": form.get("url"), "params": form.get("params"),
+                        "title": sub.get("title") or "Оплата брони",
+                        "note": "%s · %s" % (part.get("seats") or "",
+                                             sub.get("cinema") or "")}
     return None
 
 
@@ -1658,19 +1682,31 @@ def release_hold(sub):
     hold = sub.get("hold")
     if not hold:
         return True
-    try:
-        if hold.get("src") == "gt":
+    if hold.get("src") == "gt":
+        try:
             return bool(gt.cancel_order(hold["payment_id"], BOOK_PHONE))
-        return cm.cancel(hold["payment_id"], token=TOKEN_CM["v"])
-    except Exception as e:
-        log("не снял бронь %s: %s" % (hold.get("payment_id"), e))
-        return False
+        except Exception as e:
+            log("не снял бронь %s: %s" % (hold.get("payment_id"), e))
+            return False
+    ok = True
+    for part in hold_parts(hold):
+        try:
+            cm.cancel(part["payment_id"], token=TOKEN_CM["v"])
+        except Exception as e:
+            log("не снял бронь %s: %s" % (part["payment_id"], e))
+            ok = False
+    return ok
 
 
 def pay_keyboard(sub, s, link):
     """Кнопки под бронью. У CINEMATICA оплата пока капризная, поэтому рядом
     лежит запасной ход: снять бронь и купить те же места руками на сайте."""
-    kb = [[{"text": T("btn_pay"), "url": link}]]
+    parts = hold_parts(sub.get("hold"))
+    if len(parts) > 1:
+        kb = [[{"text": "%s %d/%d · %s" % (T("btn_pay"), n, len(parts), p.get("seats")),
+                "url": p["url"]}] for n, p in enumerate(parts, 1)]
+    else:
+        kb = [[{"text": T("btn_pay"), "url": link}]]
     site = session_url(sub, s)
     if site:
         kb.append([{"text": T("btn_release"),
@@ -1703,13 +1739,30 @@ def do_booking(sub, force=False):
             return
 
         form = None
+        parts = None
         if s["src"] == "cm":
-            pid, link, form = cm.book(raw["cinema_id"], raw["hall_id"], raw["id"],
-                                      picked, BOOK_PHONE, BOOK_EMAIL or None,
-                                      token=TOKEN_CM["v"])
+            parts = []
+            try:
+                for chunk in split_seats(picked):
+                    pid, plink, pform = cm.book(raw["cinema_id"], raw["hall_id"], raw["id"],
+                                                chunk, BOOK_PHONE, BOOK_EMAIL or None,
+                                                token=TOKEN_CM["v"])
+                    # у CINEMATICA оплата начинается с формы — ведём на страничку бота
+                    parts.append({"payment_id": pid, "url": pay_url(pform) or plink,
+                                  "form": pform, "seats": cm.seats_text(chunk),
+                                  "count": len(chunk),
+                                  "total": cat._money(sum(float(x.get("price") or 0)
+                                                          for x in chunk))})
+            except Exception:
+                # половина компании без мест никому не нужна — снимаем всё
+                for part in parts:
+                    try:
+                        cm.cancel(part["payment_id"], token=TOKEN_CM["v"])
+                    except Exception as e:
+                        log("не снял бронь %s: %s" % (part["payment_id"], e))
+                raise
+            pid, link, form = parts[0]["payment_id"], parts[0]["url"], parts[0]["form"]
             deadline = None
-            # у CINEMATICA оплата начинается с формы — ведём на страничку бота
-            link = pay_url(form) or link
         else:
             pid, link, deadline = gt.order(
                 raw["seance_id"], raw["cinema_id"], data.get("release_id"),
@@ -1718,11 +1771,16 @@ def do_booking(sub, force=False):
             sub["hold"] = {"payment_id": pid, "url": link, "ts": time.time(),
                            "src": s["src"], "deadline": deadline,
                            "seats": cm.seats_text(picked),
-                           "form": form, "sid": s["sid"]}
+                           "form": form, "sid": s["sid"], "parts": parts,
+                           "when": "%s · %s · %s" % (s["hall"], d_long(s["date"]), s["time"])}
         save_state()
 
         total = sum(float(p.get("price") or 0) for p in picked)
+        with _lock:
+            sub["hold"]["total"] = cat._money(total)
         edge = "" if cm.is_central(data, picked) else T("booked_edge")
+        if parts and len(parts) > 1:
+            edge += T("booked_split", count=len(parts), limit=MAX_PER_ORDER)
         send(chat_id,
              T("booked", title=esc(sub["title"]), cinema=esc(s["cinema"]),
                hall=esc(s["hall"]), date=esc(d_long(s["date"])), time=s["time"],
@@ -1730,6 +1788,12 @@ def do_booking(sub, force=False):
                edge=edge),
              pay_keyboard(sub, s, link))
         log("бронь %s: %s" % (sub["title"], cm.seats_text(picked)))
+        phone_event(sub, "booked", renew=bool(force), url=link,
+                    when=sub["hold"]["when"], seats=sub["hold"]["seats"],
+                    total=sub["hold"]["total"],
+                    pays=[{"url": p["url"], "seats": p["seats"], "total": p["total"]}
+                          for p in hold_parts(sub["hold"])],
+                    until=int(time.time() + hold_ttl(sub["hold"])))
     except Exception as e:
         log("booking error:", e)
         send(chat_id, T("booking_failed", error=esc(e)))
@@ -1775,8 +1839,31 @@ def booking_once():
                 if st is not None:
                     log("статус заказа %s: %s" % (hold["payment_id"], st))
             else:
-                paid = _looks_paid(cm.payment_status(hold["payment_id"],
-                                                     token=TOKEN_CM["v"]))
+                parts = hold_parts(hold)
+                done = [p for p in parts if _looks_paid(
+                    cm.payment_status(p["payment_id"], token=TOKEN_CM["v"]))]
+                paid = len(done) == len(parts)
+                if done and not paid:
+                    # часть компании оплатила: её места остаются, остальное
+                    # бронь продолжает держать и продлевать
+                    rest = [p for p in parts if p not in done]
+                    with _lock:
+                        hold["parts"] = rest
+                        hold["payment_id"], hold["url"], hold["form"] = (
+                            rest[0]["payment_id"], rest[0]["url"], rest[0]["form"])
+                        hold["seats"] = "; ".join(p["seats"] for p in rest)
+                        sub["seats"] = sum(p.get("count") or 0 for p in rest) or sub["seats"]
+                    save_state()
+                    send(sub["chat_id"], T("paid_part",
+                                           paid=esc("; ".join(p["seats"] for p in done)),
+                                           rest=esc(hold["seats"])),
+                         [[{"text": "%s · %s" % (T("btn_pay"), p["seats"]), "url": p["url"]}]
+                          for p in rest])
+                    phone_event(sub, "booked", renew=True, url=rest[0]["url"],
+                                when=hold.get("when") or "", seats=hold["seats"],
+                                total="", until=int(time.time() + hold_ttl(hold)),
+                                pays=[{"url": p["url"], "seats": p["seats"],
+                                       "total": p.get("total") or ""} for p in rest])
         except Exception as e:
             log("статус оплаты %s: %s" % (sub["title"], e))
             paid = False
@@ -1786,6 +1873,7 @@ def booking_once():
                 sub["seats"] = None
             save_state()
             send(sub["chat_id"], T("paid_auto"))
+            phone_event(sub, "clear")
             continue
         if hold_ttl(hold) <= HOLD_RENEW_SECONDS:
             log("бронь остыла, повторяю:", sub["title"])
@@ -1890,6 +1978,260 @@ def send_text_sample(chat_id, key, value=None):
         rows.append(extra)            # кнопка, которая видна не всегда (например, IMAX)
     kb = [[{"text": label(k), "callback_data": "noop"} for k in row] for row in rows]
     return bool(send(chat_id, note + body, kb or None))
+
+
+# ------------------------------------------------------------ телефон-будильник
+#
+# Приложение на Android раз в несколько секунд забирает «ящик» владельца:
+# события (бронь поставлена, появились сеансы, бронь снята) и текущие брони.
+# Один GET в Redis на опрос — чтобы уложиться в бесплатный тариф Upstash.
+
+KV_BOX = "sessionspy:box:%s"
+KV_PAIR = "sessionspy:pair:%s"
+KV_SEEN = "sessionspy:seen:%s"
+APP_REPO = os.environ.get("APP_REPO", "Umarkhn1/telegrambots").strip()
+APP_TAG = "sessionspy-app-"
+PAIR_TTL = 15 * 60
+
+
+def _device_key():
+    secret = (os.environ.get("DEVICE_SECRET") or os.environ.get("WORK_SECRET") or "").strip()
+    return hmac.new(secret.encode(), b"sessionspy-device", hashlib.sha256).digest() if secret else None
+
+
+def device_token(user):
+    key = _device_key()
+    sig = hmac.new(key, str(user).encode(), hashlib.sha256).hexdigest()[:40]
+    return "%s.%s" % (user, sig)
+
+
+def token_user(token):
+    """Владелец по токену телефона или None. Подпись — HMAC, базы не нужно."""
+    key = _device_key()
+    if not key or not token or "." not in token:
+        return None
+    user, sig = token.rsplit(".", 1)
+    want = hmac.new(key, user.encode(), hashlib.sha256).hexdigest()[:40]
+    if not hmac.compare_digest(sig, want):
+        return None
+    try:
+        return int(user)
+    except ValueError:
+        return None
+
+
+def holds_of(user):
+    out = []
+    for sub in STATE["subs"].values():
+        hold = sub.get("hold")
+        if not hold or str(sub.get("owner")) != str(user):
+            continue
+        out.append({"sub": sub["id"], "title": sub["title"],
+                    "cinema": sub.get("cinema") or "",
+                    "when": hold.get("when") or "", "seats": hold.get("seats") or "",
+                    "total": hold.get("total") or "", "url": hold.get("url") or "",
+                    "pays": [{"url": p.get("url"), "seats": p.get("seats"),
+                              "total": p.get("total") or ""} for p in hold_parts(hold)],
+                    "until": int(time.time() + max(0, hold_ttl(hold)))})
+    return out
+
+
+def phone_push(user, ev):
+    """Кладёт событие в ящик телефона. Ошибка Redis боту не мешает."""
+    if not SERVERLESS or not user or not _device_key():
+        return
+    key = KV_BOX % user
+    try:
+        raw = kv("GET", key)
+        box = json.loads(raw) if raw else {"seq": 0, "events": []}
+        box["seq"] = int(box.get("seq") or 0) + 1
+        ev = dict(ev, id=box["seq"], ts=int(time.time()))
+        box["events"] = (box.get("events") or [])[-19:] + [ev]
+        box["holds"] = holds_of(user)
+        kv("SET", key, json.dumps(box, ensure_ascii=False))
+    except Exception as e:
+        log("телефон: событие не записано:", e)
+
+
+def phone_event(sub, kind, **extra):
+    user = sub.get("owner") or (sub["chat_id"] if int(sub["chat_id"]) > 0 else None)
+    ev = {"kind": kind, "sub": sub["id"], "title": sub["title"],
+          "cinema": sub.get("cinema") or ""}
+    ev.update(extra)
+    phone_push(user, ev)
+
+
+def phone_box(token, after=0, beat=False):
+    user = token_user(token)
+    if not user:
+        return None
+    raw = kv("GET", KV_BOX % user)
+    box = json.loads(raw) if raw else {"seq": 0, "events": [], "holds": []}
+    if beat:
+        try:
+            kv("SET", KV_SEEN % user, int(time.time()))
+        except Exception:
+            pass
+    now = int(time.time())
+    return {"seq": box.get("seq", 0), "now": now,
+            "events": [e for e in box.get("events") or [] if e.get("id", 0) > after],
+            "holds": [h for h in box.get("holds") or [] if h.get("until", 0) > now]}
+
+
+def phone_pair(code, name):
+    """Код из /phone -> токен телефона."""
+    code = re.sub(r"\D", "", str(code or ""))
+    if len(code) != 6 or not _device_key():
+        return None
+    user = kv("GET", KV_PAIR % code)
+    if not user:
+        return None
+    kv("DEL", KV_PAIR % code)
+    user = int(user)
+    raw = kv("GET", KV_BOX % user)
+    seq = (json.loads(raw).get("seq") or 0) if raw else 0
+    send(user, T("phone_paired", name=esc(name or "телефон")))
+    return {"token": device_token(user), "seq": seq}
+
+
+def phone_test(user):
+    phone_push(user, {"kind": "test", "sub": "", "title": "Проверка будильника",
+                      "cinema": "SessionSpy"})
+
+
+def _tg_upload(method, field, filename, blob, mime, fields):
+    boundary = "----sessionspy%d" % random.getrandbits(48)
+    parts = []
+    for key, val in fields.items():
+        parts.append(('--%s\r\nContent-Disposition: form-data; name="%s"\r\n\r\n%s\r\n'
+                      % (boundary, key, val)).encode("utf-8"))
+    parts.append(('--%s\r\nContent-Disposition: form-data; name="%s"; '
+                  'filename="%s"\r\nContent-Type: %s\r\n\r\n'
+                  % (boundary, field, filename, mime)).encode("utf-8"))
+    parts.append(blob)
+    parts.append(("\r\n--%s--\r\n" % boundary).encode("utf-8"))
+    r = _tg_session().post(
+        API + method, data=b"".join(parts),
+        headers={"Content-Type": "multipart/form-data; boundary=%s" % boundary},
+        timeout=(6, 180))
+    return json.loads(r.content.decode("utf-8"))
+
+
+def latest_app():
+    """Последний выпуск приложения на GitHub: (тег, ссылка на apk) или None."""
+    r = requests.get("https://api.github.com/repos/%s/releases?per_page=30" % APP_REPO,
+                     headers={"Accept": "application/vnd.github+json"}, timeout=15)
+    for rel in r.json() if r.ok else []:
+        if not str(rel.get("tag_name", "")).startswith(APP_TAG) or rel.get("draft"):
+            continue
+        for a in rel.get("assets") or []:
+            if a.get("name", "").endswith(".apk"):
+                return rel["tag_name"], a["browser_download_url"]
+    return None
+
+
+def send_app(chat_id):
+    """APK в чат: первый раз файлом с GitHub, дальше по file_id."""
+    try:
+        rel = latest_app()
+    except Exception as e:
+        log("выпуск приложения:", e)
+        rel = None
+    cached = STATE.get("apk") or {}
+    if not rel and not cached.get("file_id"):
+        send(chat_id, "Сборки приложения пока нет.")
+        return
+    tag = rel[0] if rel else cached.get("tag")
+    caption = "📱 SessionSpy · %s" % tag.replace(APP_TAG, "")
+    if cached.get("tag") == tag and cached.get("file_id"):
+        if tg("sendDocument", chat_id=chat_id, document=cached["file_id"],
+              caption=caption).get("ok"):
+            return
+    try:
+        blob = requests.get(rel[1], timeout=60).content
+        res = _tg_upload("sendDocument", "document", "SessionSpy.apk", blob,
+                         "application/vnd.android.package-archive",
+                         {"chat_id": str(chat_id), "caption": caption})
+        fid = ((res.get("result") or {}).get("document") or {}).get("file_id")
+        if fid:
+            with _lock:
+                STATE["apk"] = {"tag": tag, "file_id": fid}
+            save_state()
+    except Exception as e:
+        log("отправка apk:", e)
+        send(chat_id, "Не смог отправить приложение: %s" % esc(e))
+
+
+def cmd_phone(chat_id, user_id):
+    if not SERVERLESS or not _device_key():
+        send(chat_id, "Телефон-будильник работает только в версии на Vercel.")
+        return
+    code = "%06d" % secrets.randbelow(10 ** 6)
+    kv("SET", KV_PAIR % code, user_id, "EX", PAIR_TTL)
+    seen = kv("GET", KV_SEEN % user_id)
+    status = (T("phone_online", ago=esc(_ago(int(seen)))) if seen else T("phone_never"))
+    kb = []
+    if PUBLIC_URL:
+        kb.append([{"text": T("btn_phone_pair"),
+                    "url": "%s/app/?code=%s" % (PUBLIC_URL, code)}])
+    send(chat_id, T("phone", code="%s %s" % (code[:3], code[3:]), status=status), kb)
+    send_app(chat_id)
+
+
+def _ago(ts):
+    d = max(0, int(time.time()) - ts)
+    if d < 90:
+        return "%d с назад" % d
+    if d < 5400:
+        return "%d мин назад" % (d // 60)
+    return "%d ч назад" % (d // 3600)
+
+
+def sub_paid(sub):
+    with _lock:
+        sub["hold"] = None
+        sub["seats"] = None
+    save_state()
+    send(sub["chat_id"], T("paid_manual"))
+    phone_event(sub, "clear")
+
+
+def sub_release(sub):
+    """Снять бронь по кнопке: в Telegram или с телефона."""
+    seats = (sub.get("hold") or {}).get("seats") or ""
+    s = find_session(sub)
+    ok = release_hold(sub)
+    with _lock:
+        sub["hold"] = None
+    save_state()
+    phone_event(sub, "clear")
+    if not ok:
+        send(sub["chat_id"], T("release_failed", seats=esc(seats)))
+        return False
+    link = session_url(sub, s) if s else None
+    send(sub["chat_id"], T("released", seats=esc(seats)),
+         [[{"text": T("btn_open_session"), "url": link}]] if link else None)
+    return True
+
+
+def phone_act(token, action, sub_id):
+    """Кнопки приложения. Возвращает (код, текст)."""
+    user = token_user(token)
+    if not user:
+        return 403, "телефон не привязан"
+    with locked_state(wait=45):
+        sub = STATE["subs"].get(str(sub_id))
+        if not sub or str(sub.get("owner")) != str(user):
+            return 404, "бронь уже снята"
+        if action == "paid":
+            sub_paid(sub)
+            return 200, "оплата отмечена"
+        if action == "release":
+            return (200, "бронь снята") if sub_release(sub) else (502, "сайт не снял бронь")
+        if action == "again":
+            do_booking(sub, True)
+            return 200, "бронь обновлена"
+    return 400, "неизвестное действие"
 
 
 def pay_hold(order_id):

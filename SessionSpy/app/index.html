@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Привязать телефон</title>
+<style>
+  body { margin:0; min-height:100vh; display:grid; place-content:center; text-align:center;
+         font:16px/1.5 -apple-system, Segoe UI, Roboto, sans-serif; background:#0f1115; color:#e7e9ee; padding:24px }
+  .card { max-width:340px }
+  h1 { font-size:20px; margin:0 0 8px }
+  p { color:#9aa1ad; margin:0 0 20px }
+  .code { font:600 34px/1.2 ui-monospace, Menlo, monospace; letter-spacing:4px; margin:8px 0 24px }
+  a.btn { display:inline-block; padding:14px 28px; border-radius:10px; background:#3d7dff;
+          color:#fff; text-decoration:none }
+</style></head>
+<body><div class="card">
+  <h1>📱 Привязать телефон</h1>
+  <p>Если приложение SessionSpy уже стоит, кнопка откроет его с этим кодом.
+     Иначе введите код в приложении сами.</p>
+  <div class="code" id="code">——————</div>
+  <a class="btn" id="open" href="#">Открыть приложение</a>
+</div>
+<script>
+  var code = (new URLSearchParams(location.search).get('code') || '').replace(/\D/g, '').slice(0, 6);
+  document.getElementById('code').textContent = code ? code.slice(0, 3) + ' ' + code.slice(3) : 'нет кода';
+  var link = 'intent://pair?code=' + code + '#Intent;scheme=sessionspy;package=uz.sessionspy.alarm;end';
+  document.getElementById('open').href = /Android/i.test(navigator.userAgent) ? link : 'sessionspy://pair?code=' + code;
+</script>
+</body></html>
