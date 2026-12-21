@@ -375,14 +375,14 @@ def payment_status(payment_id, token=None):
 
 
 def cancel(payment_id, token=None):
-    for path, body in (("/payment/dis.cancel", {"payment_id": payment_id}),
-                       ("/payment/cancel/%s" % payment_id, {})):
-        try:
-            post(path, body, token=token)
-            return True
-        except Exception:
-            continue
-    return False
+    """Снимает бронь. Сайт отвечает 200 даже на ошибку — смотрим на result."""
+    try:
+        d = post("/payment/cancel/%s" % payment_id, {}, token=token, retries=2)
+    except Exception as e:
+        raise RuntimeError("сайт не ответил на отмену: %s" % e)
+    if d.get("result") != 0:
+        raise RuntimeError(d.get("message") or "сайт не снял бронь")
+    return True
 
 
 def login(user, password):

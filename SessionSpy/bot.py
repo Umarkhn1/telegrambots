@@ -1225,10 +1225,13 @@ def on_callback(cb):
                 return
             seats = sub["hold"].get("seats") or ""
             s = find_session(sub)
-            release_hold(sub)
+            ok = release_hold(sub)
             with _lock:
                 sub["hold"] = None
             save_state()
+            if not ok:
+                send(chat_id, T("release_failed", seats=esc(seats)))
+                return
             link = session_url(sub, s) if s else None
             send(chat_id,
                  T("released", seats=esc(seats)),
@@ -1623,14 +1626,17 @@ def find_hold(order_id):
 
 
 def release_hold(sub):
-    """Снимает текущую бронь, чтобы места не висели зря."""
+    """Снимает текущую бронь, чтобы места не висели зря. True — сайт подтвердил."""
     hold = sub.get("hold")
     if not hold:
-        return
-    if hold.get("src") == "gt":
-        gt.cancel_order(hold["payment_id"], BOOK_PHONE)
-    else:
-        cm.cancel(hold["payment_id"], token=TOKEN_CM["v"])
+        return True
+    try:
+        if hold.get("src") == "gt":
+            return bool(gt.cancel_order(hold["payment_id"], BOOK_PHONE))
+        return cm.cancel(hold["payment_id"], token=TOKEN_CM["v"])
+    except Exception as e:
+        log("не снял бронь %s: %s" % (hold.get("payment_id"), e))
+        return False
 
 
 def pay_keyboard(sub, s, link):
