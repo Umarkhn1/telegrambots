@@ -240,8 +240,63 @@ def pick_seats(data, count, rows_pref=None, center=None):
         got = _pick_geometric(data, count, min_row=min(rows_pref))
         if got:
             return got
+        # большой компании целого ряда не хватило — делим на два соседних
+        # ряда одним заказом, чем сажать всех у самого экрана
+        got = _pick_split(data, count, min_row=min(rows_pref))
+        if got:
+            return got
+    elif count >= 4:
+        got = _pick_geometric(data, count)
+        if got and not is_central(data, got):
+            got = _pick_split(data, count) or got
+        if got:
+            return got
 
     return _pick_geometric(data, count)
+
+
+def _best_block(seats, vacant, count, step):
+    """Самый центральный свободный блок ряда: (блок, отклонение в креслах, x)."""
+    main = _main_group(seats, step)
+    center_x = (main[0]["x"] + main[-1]["x"]) / 2.0
+    best = None
+    for block in _free_blocks(seats, vacant, count, step):
+        bx = sum(x["x"] for x in block) / float(count)
+        dev = abs(bx - center_x) / float(step)
+        if best is None or dev < best[1]:
+            best = (block, dev, bx)
+    return best
+
+
+def _pick_split(data, count, min_row=None, max_dev=3.5):
+    """Компания в двух соседних рядах, друг за другом у середины: 7 = 4 + 3."""
+    if count < 4:
+        return None
+    scheme = data.get("scheme") or {}
+    vacant = {str(v["id"]): v for v in data.get("vacant_seats", [])}
+    rows = _rows_from_screen(scheme)
+    if not vacant or len(rows) < 2:
+        return None
+    step = _step(scheme)
+    a, b = (count + 1) // 2, count // 2
+    ideal_row = (len(rows) - 1) * 0.62
+
+    best, best_cost = None, None
+    for depth in range(len(rows) - 1):
+        r1, r2 = rows[depth]["seats"], rows[depth + 1]["seats"]
+        if min_row is not None and (_row_num(r1) or 0) < min_row:
+            continue
+        for x, y in ((a, b), (b, a)):
+            p1 = _best_block(r1, vacant, x, step)
+            p2 = _best_block(r2, vacant, y, step)
+            if not p1 or not p2 or p1[1] > max_dev or p2[1] > max_dev:
+                continue
+            d_row = depth + 0.5 - ideal_row
+            cost = ((p1[1] + p2[1]) * 2.0 + abs(p1[2] - p2[2]) / step
+                    + (d_row * 1.2 if d_row >= 0 else -d_row * 1.9))
+            if best_cost is None or cost < best_cost:
+                best_cost, best = cost, p1[0] + p2[0]
+    return _fmt(best, vacant) if best else None
 
 
 def _pick_geometric(data, count, min_row=None):
@@ -312,9 +367,16 @@ def is_central(data, picked, limit=2.5):
 def seats_text(picked):
     if not picked:
         return "—"
-    row = picked[0]["row"]
-    nums = ", ".join(str(n) for n in sorted(int(s["number"]) for s in picked))
-    return "ряд %s, мест%s %s" % (row, "о" if len(picked) == 1 else "а", nums)
+    rows = []
+    for s in picked:
+        if s["row"] not in rows:
+            rows.append(s["row"])
+    out = []
+    for row in rows:
+        nums = sorted(int(s["number"]) for s in picked if s["row"] == row)
+        out.append("ряд %s, мест%s %s" % (row, "о" if len(nums) == 1 else "а",
+                                          ", ".join(str(n) for n in nums)))
+    return "; ".join(out)
 
 
 # ------------------------------------------------------------ бронирование

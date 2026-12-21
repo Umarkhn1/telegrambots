@@ -1166,8 +1166,9 @@ def show_times(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date,
 def show_seats(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date, hall, tm):
     h = mid_hash(m["key"])
     base = SEP.join(["n", kind, h, cinema_id, date, hall, tm])
-    kb = [[{"text": "%d" % n, "callback_data": base + SEP + str(n)} for n in (1, 2, 3)],
-          [{"text": "%d" % n, "callback_data": base + SEP + str(n)} for n in (4, 5, 6)],
+    # сайт берёт больше 6 мест одним заказом (проверено на 7) — даём до 10
+    kb = [[{"text": "%d" % n, "callback_data": base + SEP + str(n)} for n in range(1, 6)],
+          [{"text": "%d" % n, "callback_data": base + SEP + str(n)} for n in range(6, 11)],
           [{"text": "Без автоброни", "callback_data": base + SEP + "0"}],
           [{"text": T("btn_back"),
             "callback_data": SEP.join(["h", kind, h, cinema_id, date, hall])}]]
