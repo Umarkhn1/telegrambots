@@ -37,6 +37,7 @@ public class MainActivity extends Activity {
     private EditText codeInput;
     private String holdsShown = null, warnShown = null;
     private boolean pairedShown;
+    private String mediaShown = "";
     private final List<Object[]> timers = new ArrayList<>();   // {TextView, until}
 
     @Override
@@ -58,7 +59,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (prefs.paired()) PollService.start(this);
-        if (prefs.paired() != pairedShown) build();
+        if (prefs.paired() != pairedShown || !mediaKey().equals(mediaShown)) build();
         warnShown = null;
         tick.post(refresh);
     }
@@ -83,6 +84,7 @@ public class MainActivity extends Activity {
 
     private void build() {
         pairedShown = prefs.paired();
+        mediaShown = mediaKey();
         holdsShown = null;
         warnShown = null;
         root = Ui.column(this);
@@ -133,6 +135,21 @@ public class MainActivity extends Activity {
         Ui.add(s, Ui.text(this, "Бронь от бота будит всегда: громко, даже в беззвучном "
                 + "режиме, пока не нажмёте «Оплатить» или «Выключить звук».", 14, Ui.MUTED, false), 6);
         Ui.add(s, Ui.button(this, "⏰ Проверить будильник", Ui.ACCENT, v -> testRing()), 12);
+
+        LinearLayout m = Ui.card(this);
+        Ui.add(root, m, 14);
+        m.addView(Ui.text(this, "Мелодия и обои", 18, Ui.TEXT, true));
+        Ui.add(m, Ui.text(this, "🎵 " + (Media.has(this, Media.SOUND) ? "своя мелодия" : "звук будильника телефона")
+                + "\n🖼 " + (Media.has(this, Media.WALLPAPER) ? "свои обои" : "красный экран"), 15, Ui.MUTED, false), 6);
+        Ui.add(m, Ui.button(this, "🎵 Выбрать мелодию", 0xFF2A2E37, v -> pick("audio/*", 11)), 10);
+        Ui.add(m, Ui.button(this, "🖼 Выбрать обои", 0xFF2A2E37, v -> pick("image/*", 12)), 8);
+        if (Media.has(this, Media.SOUND) || Media.has(this, Media.WALLPAPER)) {
+            Ui.add(m, Ui.button(this, "Вернуть как было", 0xFF2A2E37, v -> {
+                Media.reset(this, Media.SOUND);
+                Media.reset(this, Media.WALLPAPER);
+                build();
+            }), 8);
+        }
 
         if (prefs.paired()) {
             Ui.add(root, Ui.button(this, "Отвязать телефон", 0xFF2A2E37, v -> {
@@ -276,6 +293,33 @@ public class MainActivity extends Activity {
                 runOnUiThread(() -> Toast.makeText(this, "⚠️ " + e.getMessage(), Toast.LENGTH_LONG).show());
             }
         }).start();
+    }
+
+    private String mediaKey() {
+        return Media.has(this, Media.SOUND) + "/" + Media.has(this, Media.WALLPAPER);
+    }
+
+    private void pick(String type, int req) {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType(type);
+        try {
+            startActivityForResult(i, req);
+        } catch (Exception e) {
+            Toast.makeText(this, "Не нашёл выбор файлов", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int req, int res, Intent data) {
+        super.onActivityResult(req, res, data);
+        if (res != RESULT_OK || data == null || data.getData() == null) return;
+        String name = req == 11 ? Media.SOUND : Media.WALLPAPER;
+        try {
+            Media.copy(this, data.getData(), name);
+            Toast.makeText(this, req == 11 ? "🎵 Мелодия сохранена" : "🖼 Обои сохранены", Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "⚠️ " + e.getMessage(), Toast.LENGTH_LONG).show();
+        }
+        build();
     }
 
     private void testRing() {

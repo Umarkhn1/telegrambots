@@ -32,6 +32,7 @@ public class AlarmActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        Alarm.hideBanner(this);
         build();
         tick.post(update);
     }
@@ -39,6 +40,7 @@ public class AlarmActivity extends Activity {
     @Override
     protected void onPause() {
         tick.removeCallbacks(update);
+        Alarm.quietBanner(this);
         super.onPause();
     }
 
@@ -107,14 +109,14 @@ public class AlarmActivity extends Activity {
                     v -> Actions.pay(this, ev.optString("url"))), 24);
         }
 
-        Ui.add(col, Ui.button(this, "🔕 Выключить звук", 0xFF5A1814, v -> Alarm.stop(this, true)), 24);
+        Ui.add(col, Ui.button(this, "🔕 Выключить звук", dark(), v -> Alarm.stop(this, true)), 24);
         if ("booked".equals(kind)) {
-            Ui.add(col, Ui.button(this, "✅ Я оплатил", 0xFF5A1814,
+            Ui.add(col, Ui.button(this, "✅ Я оплатил", dark(),
                     v -> Actions.paid(this, sub, this::finish)), 12);
-            Ui.add(col, Ui.button(this, "🔓 Снять бронь", 0xFF5A1814,
+            Ui.add(col, Ui.button(this, "🔓 Снять бронь", dark(),
                     v -> Actions.release(this, sub, ev.optString("seats"), this::finish)), 12);
         }
-        Ui.add(col, Ui.button(this, "Закрыть", 0xFF3A0E0B, v -> {
+        Ui.add(col, Ui.button(this, "Закрыть", darker(), v -> {
             Alarm.stop(this, true);
             if (!"booked".equals(kind)) new Prefs(this).current(null);
             finish();
@@ -122,7 +124,32 @@ public class AlarmActivity extends Activity {
 
         ScrollView sv = new ScrollView(this);
         sv.addView(col);
-        setContentView(sv);
+        android.graphics.Bitmap wall = Media.wallpaper(this);
+        if (wall == null) {
+            setContentView(sv);
+            return;
+        }
+        // обои на весь экран, сверху затемнение — чтобы текст и кнопки читались
+        android.widget.FrameLayout frame = new android.widget.FrameLayout(this);
+        android.widget.ImageView img = new android.widget.ImageView(this);
+        img.setScaleType(android.widget.ImageView.ScaleType.CENTER_CROP);
+        img.setImageBitmap(wall);
+        frame.addView(img, -1, -1);
+        android.view.View shade = new android.view.View(this);
+        shade.setBackgroundColor(0x8C000000);
+        frame.addView(shade, -1, -1);
+        frame.addView(sv, -1, -1);
+        getWindow().setStatusBarColor(0xFF000000);
+        getWindow().setNavigationBarColor(0xFF000000);
+        setContentView(frame);
+    }
+
+    private int dark() {
+        return Media.has(this, Media.WALLPAPER) ? 0xB3101418 : 0xFF5A1814;
+    }
+
+    private int darker() {
+        return Media.has(this, Media.WALLPAPER) ? 0xCC000000 : 0xFF3A0E0B;
     }
 
     private static String join(String a, String b) {

@@ -28,6 +28,7 @@ final class Alarm {
     static final String CH_ALARM = "alarm";
     static final String CH_SERVICE = "service";
     static final String CH_INFO = "info";
+    static final String CH_QUIET = "alarm_quiet";
     static final int NOTIF_ALARM = 2;
     static final int NOTIF_INFO = 3;
     private static final long MAX_RING_MS = 10 * 60_000L;
@@ -56,6 +57,12 @@ final class Alarm {
         svc.setDescription("Постоянное уведомление: приложение на связи с ботом");
         svc.setShowBadge(false);
         nm.createNotificationChannel(svc);
+
+        NotificationChannel quiet = new NotificationChannel(CH_QUIET, "Будильник идёт",
+                NotificationManager.IMPORTANCE_LOW);
+        quiet.setDescription("Будильник звонит, а его экран свёрнут");
+        quiet.setSound(null, null);
+        nm.createNotificationChannel(quiet);
 
         NotificationChannel info = new NotificationChannel(CH_INFO, "Новые сеансы (тихо)",
                 NotificationManager.IMPORTANCE_DEFAULT);
@@ -131,21 +138,29 @@ final class Alarm {
             am.setStreamVolume(AudioManager.STREAM_ALARM, am.getStreamMaxVolume(AudioManager.STREAM_ALARM), 0);
         } catch (Exception ignored) {
         }
+        // своя мелодия, если выбрана; не открылась — обычный звук будильника
+        if (Media.has(ctx, Media.SOUND) && play(ctx, Uri.fromFile(Media.file(ctx, Media.SOUND)))) return;
         Uri uri = RingtoneManager.getActualDefaultRingtoneUri(ctx, RingtoneManager.TYPE_ALARM);
         if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
         if (uri == null) uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION);
+        play(ctx, uri);
+    }
+
+    private static boolean play(Context ctx, Uri uri) {
         try {
             MediaPlayer mp = new MediaPlayer();
             mp.setAudioAttributes(new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ALARM)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION).build());
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build());
             mp.setDataSource(ctx, uri);
             mp.setLooping(true);
             mp.prepare();
             mp.start();
             player = mp;
+            return true;
         } catch (Exception e) {
             player = null;
+            return false;
         }
     }
 
@@ -156,15 +171,19 @@ final class Alarm {
         return ctx.getSystemService(Vibrator.class);
     }
 
+    /** Вибрация на полную силу: длинные удары по секунде с короткими паузами. */
     private static void startVibration(Context ctx) {
-        long[] pattern = {0, 800, 400, 800, 400, 1500, 600};
+        long[] timings = {0, 1200, 200, 1200, 200, 500, 120, 500, 120, 500, 300};
+        int[] amps = {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0};
         Vibrator v = vibrator(ctx);
+        VibrationEffect effect = v.hasAmplitudeControl()
+                ? VibrationEffect.createWaveform(timings, amps, 1)
+                : VibrationEffect.createWaveform(timings, 1);
         if (Build.VERSION.SDK_INT >= 33) {
-            v.vibrate(VibrationEffect.createWaveform(pattern, 1),
-                    new android.os.VibrationAttributes.Builder()
-                            .setUsage(android.os.VibrationAttributes.USAGE_ALARM).build());
+            v.vibrate(effect, new android.os.VibrationAttributes.Builder()
+                    .setUsage(android.os.VibrationAttributes.USAGE_ALARM).build());
         } else {
-            v.vibrate(VibrationEffect.createWaveform(pattern, 1), new AudioAttributes.Builder()
+            v.vibrate(effect, new AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_ALARM).build());
         }
     }
@@ -175,6 +194,32 @@ final class Alarm {
             case "sessions": return "🎬 Появились сеансы";
             default: return "⏰ Проверка будильника";
         }
+    }
+
+    /** Экран будильника открыт — всплывающая плашка над ним только мешает. */
+    static void hideBanner(Context ctx) {
+        ctx.getSystemService(NotificationManager.class).cancel(NOTIF_ALARM);
+    }
+
+    /** Экран свернули, а звонок идёт — тихая плашка, чтобы вернуться к нему. */
+    static void quietBanner(Context ctx) {
+        JSONObject ev = new Prefs(ctx).current();
+        if (ev == null || !ringing()) return;
+        PendingIntent open = PendingIntent.getActivity(ctx, 1,
+                new Intent(ctx, AlarmActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        PendingIntent stop = PendingIntent.getBroadcast(ctx, 2,
+                new Intent(ctx, BootReceiver.class).setAction(BootReceiver.ACTION_STOP),
+                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        Notification n = new Notification.Builder(ctx, CH_QUIET)
+                .setSmallIcon(R.drawable.ic_stat)
+                .setContentTitle(headline(ev))
+                .setContentText(ev.optString("title"))
+                .setContentIntent(open)
+                .setOngoing(true)
+                .addAction(new Notification.Action.Builder(null, "🔕 Стоп", stop).build())
+                .build();
+        ctx.getSystemService(NotificationManager.class).notify(NOTIF_ALARM, n);
     }
 
     private static void showNotification(Context ctx, JSONObject ev) {
