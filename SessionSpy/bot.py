@@ -1558,7 +1558,15 @@ def watch_once(fresh_fetch=True):
             save_state()
             notify(sub, fresh, first=not seen)
             if booking_ready(sub):
-                do_booking(sub)
+                hold = sub.get("hold")
+                if not hold:
+                    do_booking(sub)
+                else:
+                    # бронь уже есть: переезжаем, только если новый сеанс
+                    # ближе к желаемому времени, и старую бронь снимаем
+                    best = find_session(sub)
+                    if best and best["sid"] != hold.get("sid"):
+                        do_booking(sub, force=True)
         elif (sub.get("last_remind") and not sub.get("hold")
               and sub.get("reminders", 0) < MAX_REMINDERS
               and time.time() - sub["last_remind"] >= REMIND_SECONDS):
@@ -1603,7 +1611,9 @@ def find_session(sub):
         return None
     want = sub.get("want_time")
     if want:
-        mine.sort(key=lambda s: (abs(minutes(s["time"]) - minutes(want)), s["time"]))
+        # ночной сеанс (00:30) — продолжение вечера, а не утро
+        night = lambda t: minutes(t) + (24 * 60 if minutes(t) < 5 * 60 else 0)
+        mine.sort(key=lambda s: (abs(night(s["time"]) - night(want)), night(s["time"])))
     else:
         mine.sort(key=lambda s: s["time"])
     return mine[0]
@@ -1707,7 +1717,7 @@ def do_booking(sub, force=False):
             sub["hold"] = {"payment_id": pid, "url": link, "ts": time.time(),
                            "src": s["src"], "deadline": deadline,
                            "seats": cm.seats_text(picked),
-                           "form": form}
+                           "form": form, "sid": s["sid"]}
         save_state()
 
         total = sum(float(p.get("price") or 0) for p in picked)
