@@ -935,31 +935,33 @@ def show_sessions(chat_id, message_id, is_photo, kind, m, ss, cinema_id,
     render(chat_id, message_id, is_photo, card(m["title"], venue, mine), kb)
 
 
-def free_dates(ss, cinema_id):
-    """Даты, на которые сеансов ещё нет — их и есть смысл ждать."""
-    busy = {s["date"] for s in ss if s["cinema_id"] == cinema_id}
+def choose_dates(ss, cinema_id):
+    """Даты для настройки: дни, что уже есть на сайте (на них можно сразу
+    включить автобронь), и дни впереди, которых в расписании ещё нет.
+    Возвращает [(дата, есть ли сеансы)] по порядку."""
     today = datetime.now().date()
-    out = []
+    on_site = {s["date"] for s in ss if s["cinema_id"] == cinema_id
+               and s["date"] >= today.strftime("%Y-%m-%d")}
+    days = set(on_site)
     for i in range(1, DAYS_AHEAD + 1):
-        iso = (today + timedelta(days=i)).strftime("%Y-%m-%d")
-        if iso not in busy:
-            out.append(iso)
-    return out
+        days.add((today + timedelta(days=i)).strftime("%Y-%m-%d"))
+    return [(iso, iso in on_site) for iso in sorted(days)]
 
 
 def show_dates(chat_id, message_id, is_photo, kind, m, ss, cinema_id, page=0,
                user_id=None):
     h = mid_hash(m["key"])
     base = SEP.join(["d", kind, h, cinema_id])
-    days = free_dates(ss, cinema_id)
+    days = choose_dates(ss, cinema_id)
     pages = max(1, (len(days) + DATES_PER_PAGE - 1) // DATES_PER_PAGE)
     page = max(0, min(page, pages - 1))
 
     kb = [[{"text": T("btn_any_change"),
             "callback_data": base + SEP + "any"}]]
     row = []
-    for iso in days[page * DATES_PER_PAGE:(page + 1) * DATES_PER_PAGE]:
-        row.append({"text": d_short(iso), "callback_data": base + SEP + iso})
+    for iso, on_site in days[page * DATES_PER_PAGE:(page + 1) * DATES_PER_PAGE]:
+        row.append({"text": ("🎬 " if on_site else "") + d_short(iso),
+                    "callback_data": base + SEP + iso})
         if len(row) == 3:
             kb.append(row)
             row = []
@@ -1052,7 +1054,17 @@ def venue_title(cinema_id):
 
 
 def halls_for(ss, cinema_id):
-    return halls_of(ss, cinema_id) or cinema_halls(cinema_id)
+    """Все залы кинотеатра: и те, где фильм уже идёт, и остальные —
+    фильм могут поставить в IMAX позже."""
+    out = dict(cinema_halls(cinema_id)) if cinema_id not in ("any", None) else {}
+    out.update(halls_of(ss, cinema_id))
+    return out
+
+
+def on_date(ss, cinema_id, date):
+    """Сеансы фильма в кинотеатре на выбранный день."""
+    return [s for s in ss if s["cinema_id"] == cinema_id
+            and (date == "any" or s["date"] == date)]
 
 
 PREF_TIMES = ["10:00", "13:00", "16:00", "19:00", "21:00", "23:00"]
@@ -1082,13 +1094,33 @@ def book_hint(user_id, need):
     return T("book_hint", need=need)
 
 
+def hid_rank(count, hid):
+    return 0 if hid in count else 1
+
+
+def _sessions_word(n):
+    if n % 10 == 1 and n % 100 != 11:
+        return "сеанс"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "сеанса"
+    return "сеансов"
+
+
 def show_halls(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date,
                user_id=None):
     h = mid_hash(m["key"])
     base = SEP.join(["h", kind, h, cinema_id, date])
     kb = [[{"text": T("btn_any_hall"), "callback_data": base + SEP + "all"}]]
-    for hid, name in sorted(halls_for(ss, cinema_id).items(), key=lambda kv: kv[1]):
-        kb.append([{"text": short(name, 30), "callback_data": base + SEP + hid}])
+    count = {}
+    if date != "any":
+        for s in on_date(ss, cinema_id, date):
+            count[str(s["hall_id"])] = count.get(str(s["hall_id"]), 0) + 1
+    # залы с сеансами на этот день — первыми и с числом сеансов
+    for hid, name in sorted(halls_for(ss, cinema_id).items(),
+                            key=lambda kv: (hid_rank(count, kv[0]), kv[1])):
+        label = short(name, 30) + (" · %d %s" % (count[hid], _sessions_word(count[hid]))
+                                   if hid in count else "")
+        kb.append([{"text": label, "callback_data": base + SEP + hid}])
     vb = video_button(m)
     if vb:
         kb.append(vb)
@@ -1103,8 +1135,8 @@ def show_times(chat_id, message_id, is_photo, kind, m, ss, cinema_id, date,
                hall, user_id=None):
     h = mid_hash(m["key"])
     base = SEP.join(["tm", kind, h, cinema_id, date, hall])
-    times = sorted({s["time"] for s in ss if s["cinema_id"] == cinema_id
-                    and (hall == "all" or str(s["hall_id"]) == hall)})
+    times = sorted({s["time"] for s in on_date(ss, cinema_id, date)
+                    if hall == "all" or str(s["hall_id"]) == hall})
     # у фильма из «скоро» сеансов ещё нет — тогда спрашиваем ориентир
     guess = not times
     kb = [[{"text": "Любое время" if not guess else "Любое — первый сеанс",
@@ -1301,7 +1333,7 @@ def on_callback(cb):
             show_dates(chat_id, mid, is_photo, kind, m, ss, p[3],
                        int(p[4]) if len(p) > 4 else 0, uid)
         elif step == "d":
-            if not halls_of(ss, p[3]) and p[3] not in _HALLS["map"]:
+            if halls_stale() or p[3] not in _HALLS["map"]:
                 busy(chat_id, mid, is_photo, "🏛 Собираю список залов…")
             show_halls(chat_id, mid, is_photo, kind, m, ss, p[3], p[4], uid)
         elif step == "h":
