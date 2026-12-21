@@ -23,7 +23,10 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - uses: android-actions/setup-android@v3
+      # Android SDK на сборочной машине GitHub уже стоит ($ANDROID_HOME),
+      # недостающие платформы Gradle докачает сам
+      - name: Лицензии SDK
+        run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
       - name: Ключ подписи
         env:
           SIGN_STORE_B64: ${{ secrets.SESSIONSPY_SIGN_STORE_B64 }}
