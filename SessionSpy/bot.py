@@ -86,6 +86,7 @@ SERVERLESS = bool(KV_URL and KV_TOKEN)
 KV_STATE = "sessionspy:state"
 KV_LOCK = "sessionspy:lock"
 KV_TEXTS = "sessionspy:texts"
+KV_HALLS = "sessionspy:halls"
 TEXTS_PATH = os.path.join(STATE_DIR, "texts.json")
 LOCK_MS = 150000          # дольше самого долгого вызова функции
 # Бронь продлевается заранее: на Vercel проверка идёт раз в минуту, а не раз
@@ -982,33 +983,60 @@ def halls_of(ss, cinema_id):
 
 
 _HALLS = {"map": {}, "ts": 0}
+HALLS_TTL = 6 * 3600
 
 
-def build_hall_index(limit=8):
-    """Залы кинотеатров по текущему расписанию — нескольких фильмов хватает,
-    чтобы собрать почти все залы города."""
+def build_hall_index(limit=None):
+    """Залы кинотеатров по текущему расписанию всех фильмов.
+
+    У фильма из «скоро» сеансов ещё нет, и залы для автоброни берутся
+    отсюда. Первых нескольких фильмов мало: большие залы (IMAX, ATMOS)
+    часто заняты одним-двумя фильмами, поэтому смотрим всю афишу."""
     found = dict(_HALLS["map"])
-    for m in movies("t")[:limit]:
+
+    def fetch(m):
         try:
-            ss = sessions(m, ttl=900)
+            return sessions(m, ttl=900)
         except Exception:
-            continue
-        for s in ss:
-            if s.get("hall"):
-                found.setdefault(s["cinema_id"], {})[str(s["hall_id"])] = s["hall"]
+            return []
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        for ss in ex.map(fetch, movies("t")[:limit]):
+            for s in ss:
+                if s.get("hall"):
+                    found.setdefault(s["cinema_id"], {})[str(s["hall_id"])] = s["hall"]
     with _lock:
         _HALLS["map"], _HALLS["ts"] = found, time.time()
+    if SERVERLESS:
+        try:
+            kv("SET", KV_HALLS, json.dumps(_HALLS, ensure_ascii=False))
+        except Exception as e:
+            log("индекс залов не сохранён:", e)
     return found
+
+
+def load_hall_index():
+    """На Vercel память живёт недолго — индекс залов хранится в Redis."""
+    if SERVERLESS and not _HALLS["map"]:
+        try:
+            raw = kv("GET", KV_HALLS)
+            if raw:
+                d = json.loads(raw)
+                with _lock:
+                    _HALLS["map"], _HALLS["ts"] = d.get("map") or {}, d.get("ts") or 0
+        except Exception as e:
+            log("индекс залов не прочитан:", e)
+
+
+def halls_stale():
+    load_hall_index()
+    return not _HALLS["map"] or time.time() - _HALLS["ts"] > HALLS_TTL
 
 
 def cinema_halls(cinema_id):
     """Залы кинотеатра, когда у самого фильма сеансов ещё нет."""
-    # на пустом кэше берём немного фильмов, чтобы нажатие не ждало долго:
-    # полный индекс собирается фоном на старте
-    if not _HALLS["map"] or time.time() - _HALLS["ts"] > 6 * 3600:
-        build_hall_index(6)
-    if cinema_id not in _HALLS["map"]:
-        build_hall_index(20)   # кинотеатра не было в первых фильмах — ищем шире
+    if halls_stale() or cinema_id not in _HALLS["map"]:
+        build_hall_index()
     return _HALLS["map"].get(cinema_id, {})
 
 
@@ -1794,6 +1822,11 @@ def run_tick():
             log("сеансы %s: %s" % (sub["title"], e))
 
     list(POOL.map(fetch, subs))
+    if halls_stale():
+        try:
+            build_hall_index()
+        except Exception as e:
+            log("индекс залов:", e)
     try:
         with locked_state(wait=20):
             try:
@@ -1889,7 +1922,7 @@ def warmup():
         cat.tashkent_cinemas()
         for kind in ("t", "s"):
             log("прогрев %s: %d фильмов" % (kind, len(movies(kind))))
-        idx = build_hall_index(20)
+        idx = build_hall_index()
         log("индекс залов: %d кинотеатров, %d залов"
             % (len(idx), sum(len(v) for v in idx.values())))
     except Exception as e:
