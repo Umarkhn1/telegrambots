@@ -12,6 +12,7 @@ cinematica.uz не отдаёт ссылку на кассу: её страни�
 """
 
 import html
+import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -48,10 +49,11 @@ GONE = u"""<!doctype html><html lang="ru"><head><meta charset="utf-8">
 
 
 def _page(hold):
-    fields = "\n".join(
-        '    <input type="hidden" name="%s" value="%s">'
-        % (html.escape(str(k), True), html.escape(str(v), True))
-        for k, v in (hold.get("params") or {}).items())
+    # Сайт отправляет шлюзу одно поле param с JSON заказа; отдельные поля
+    # шлюз не понимает и отвечает «Error: Bad request.»
+    param = json.dumps(hold.get("params") or {}, ensure_ascii=False,
+                       separators=(",", ":"))
+    fields = '    <input type="hidden" name="param" value="%s">' % html.escape(param, True)
     return PAGE.format(
         title=html.escape(hold.get("title") or "Оплата брони"),
         note=html.escape(hold.get("note") or ""),
